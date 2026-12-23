@@ -1,4 +1,4 @@
-# Установщик ComfyTray 3.7.1
+# Установщик ComfyTray 3.7.2
 
 Начиная с 3.7.1 программа и мастер не меняют автозагрузку панели. Подробности в [README проекта](../README.md).
 
@@ -9,7 +9,7 @@
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\Build.ps1
 ```
 
-Результат: `setup\output\ComfyTray-Setup-3.7.1.exe`. Скрипт выводит SHA-256.
+Результат: `setup\output\ComfyTray-Setup-3.7.2.exe`. Скрипт выводит SHA-256.
 Подпись выпуска сертификатом разработчика не настроена.
 
 Скрипт использует `%LOCALAPPDATA%\Temp\opencode\IS711\ISCC.exe`.

@@ -11,3 +11,17 @@
 # Local optional Ryzen module and exported settings
 /native/resources/AMDFamily17.bin
 *.comfytray
+
+# Local configuration, credentials and diagnostic output
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.dmp
+*.log
+*.pdb
+*.reg
+battery.txt

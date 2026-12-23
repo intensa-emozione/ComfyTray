@@ -1,4 +1,4 @@
-﻿#define Version "3.7.1"
+﻿#define Version "3.7.2"
 #ifndef InputDir
   #define InputDir ".."
 #endif

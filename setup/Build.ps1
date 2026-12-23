@@ -31,8 +31,10 @@ if (!$PSBoundParameters.ContainsKey('ISCC') -and !(Test-Path -LiteralPath $ISCC)
     if ($process.ExitCode) { throw "Inno Setup: $($process.ExitCode)" }
 }
 Confirm-Publisher $ISCC
+& "$PSScriptRoot\Test-Privacy.ps1" -Path (@("$root\ComfyTray.exe") + (Get-ChildItem "$root\hardware\dist" -File -Recurse).FullName)
 & $ISCC /Q "$PSScriptRoot\Hardware.iss"
 if ($LASTEXITCODE) { throw "ISCC hardware: $LASTEXITCODE" }
 & $ISCC /Q "$PSScriptRoot\ComfyTray.iss"
 if ($LASTEXITCODE) { throw "ISCC: $LASTEXITCODE" }
-Get-FileHash -LiteralPath "$PSScriptRoot\output\ComfyTray-Setup-3.7.1.exe" | Format-List
+& "$PSScriptRoot\Test-Privacy.ps1" -Path "$root\hardware\HardwareSetup.exe","$PSScriptRoot\output\ComfyTray-Setup-3.7.2.exe"
+Get-FileHash -LiteralPath "$PSScriptRoot\output\ComfyTray-Setup-3.7.2.exe" | Format-List

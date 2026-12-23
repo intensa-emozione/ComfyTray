@@ -5,7 +5,10 @@ if (!(Get-Command cargo -ErrorAction SilentlyContinue) -and (Test-Path "$tool\bi
     $env:CARGO_HOME = "$base\cargo"
     $env:PATH = "$tool\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained;$tool\bin;$env:PATH"
 }
-$env:RUSTFLAGS = '-C target-feature=+crt-static'
+$flags = @('-C', 'target-feature=+crt-static', "--remap-path-prefix=$env:USERPROFILE=/user",
+    "--remap-path-prefix=$PSScriptRoot=/ComfyTray")
+if ($env:CARGO_HOME) { $flags += "--remap-path-prefix=$env:CARGO_HOME=/cargo" }
+$env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
 $manifest = "$PSScriptRoot\native\Cargo.toml"
 $env:CARGO_TARGET_DIR = "$env:TEMP\ComfyTray-build"
 if ($args.Count) {
