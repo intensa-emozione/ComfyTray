@@ -1,0 +1,5 @@
+# The hardware pack copies these verbatim and records their SHA-256 hashes.
+/hardware/LICENSE -text
+/hardware/Sources.txt -text
+/hardware/THIRD-PARTY-NOTICES.txt -text whitespace=-blank-at-eol
+/hardware/SHA256SUMS -text whitespace=cr-at-eol

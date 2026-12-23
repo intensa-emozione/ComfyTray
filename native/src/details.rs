@@ -1,0 +1,573 @@
+use std::mem::{size_of_val, transmute};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use windows::core::{s, w};
+use windows::Win32::{
+    Foundation::{FreeLibrary, FILETIME, HANDLE, NO_ERROR},
+    NetworkManagement::{
+        IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2},
+        Ndis::IfOperStatusUp,
+    },
+    System::{
+        LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+        Performance::{
+            PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
+            PdhOpenQueryW, PDH_FMT, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE,
+        },
+        Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ},
+        Threading::GetSystemTimes,
+    },
+};
+
+fn text(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end]).trim().to_owned()
+}
+
+// Discard the baseline after the pointer has left the icon for several seconds.
+struct Samples<T>(Mutex<Option<(Instant, T)>>);
+
+impl<T> Samples<T> {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn update(&self, value: T) -> Option<(T, f64)> {
+        let mut last = self.0.lock().ok()?;
+        let now = Instant::now();
+        let (then, old) = last.replace((now, value))?;
+        let dt = now.duration_since(then);
+        (!dt.is_zero() && dt <= Duration::from_secs(3)).then_some((old, dt.as_secs_f64()))
+    }
+}
+
+fn usage((idle, total): (u64, u64), (old_idle, old_total): (u64, u64)) -> Option<f64> {
+    let elapsed = total.checked_sub(old_total)?;
+    let busy = elapsed.checked_sub(idle.checked_sub(old_idle)?)?;
+    (elapsed > 0).then(|| 100.0 * busy as f64 / elapsed as f64)
+}
+
+fn cpu_usage() -> Option<f64> {
+    static TIMES: Samples<(u64, u64)> = Samples::new();
+    let [mut idle, mut kernel, mut user] = [FILETIME::default(); 3];
+    unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).ok()? };
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    // Kernel time already includes idle time.
+    let current = (ticks(idle), ticks(kernel) + ticks(user));
+    usage(current, TIMES.update(current)?.0)
+}
+
+struct ClockQuery {
+    query: isize,
+    performance: isize,
+    base: isize,
+    previous: Option<Instant>,
+}
+
+impl Drop for ClockQuery {
+    fn drop(&mut self) {
+        unsafe {
+            PdhCloseQuery(self.query);
+        }
+    }
+}
+
+fn ghz(base_mhz: f64, percent: f64) -> Option<f64> {
+    let value = base_mhz * percent / 100_000.0;
+    (0.01..=12.0).contains(&value).then_some(value)
+}
+
+impl ClockQuery {
+    unsafe fn open() -> Option<Self> {
+        let mut query = 0;
+        if PdhOpenQueryW(None, 0, &mut query) != 0 {
+            return None;
+        }
+        let mut q = Self {
+            query,
+            performance: 0,
+            base: 0,
+            previous: None,
+        };
+        if PdhAddEnglishCounterW(
+            query,
+            w!("\\Processor Information(_Total)\\% Processor Performance"),
+            0,
+            &mut q.performance,
+        ) != 0
+            || PdhAddEnglishCounterW(
+                query,
+                w!("\\Processor Information(_Total)\\Processor Frequency"),
+                0,
+                &mut q.base,
+            ) != 0
+        {
+            return None;
+        }
+        Some(q)
+    }
+
+    unsafe fn read(counter: isize) -> Option<f64> {
+        let mut value = PDH_FMT_COUNTERVALUE::default();
+        // PDH_FMT_NOCAP100: active cores can boost above nominal speed.
+        if PdhGetFormattedCounterValue(
+            counter,
+            PDH_FMT(PDH_FMT_DOUBLE.0 | 0x8000),
+            None,
+            &mut value,
+        ) != 0
+            || value.CStatus > 1
+        {
+            return None;
+        }
+        Some(value.Anonymous.doubleValue)
+    }
+
+    unsafe fn sample(&mut self) -> Option<f64> {
+        if PdhCollectQueryData(self.query) != 0 {
+            self.previous = None;
+            return None;
+        }
+        let interval = self.previous.replace(Instant::now())?.elapsed();
+        if interval < Duration::from_millis(200) || interval > Duration::from_secs(2) {
+            return None;
+        }
+        ghz(Self::read(self.base)?, Self::read(self.performance)?)
+    }
+}
+
+fn clock_speed() -> Option<f64> {
+    thread_local! {
+        static SPEED: std::cell::RefCell<Option<ClockQuery>> = std::cell::RefCell::new(unsafe {ClockQuery::open()});
+    }
+    SPEED.with(|q| unsafe { q.borrow_mut().as_mut()?.sample() })
+}
+
+// A fallback for systems where the performance counters are disabled.
+// CurrentMhz is the OS-reported P-state; it need not reflect boost.
+fn windows_mhz() -> Option<u32> {
+    use windows::Win32::System::{
+        Power::*,
+        SystemInformation::{GetSystemInfo, SYSTEM_INFO},
+    };
+    let mut info = SYSTEM_INFO::default();
+    unsafe { GetSystemInfo(&mut info) };
+    if !(1..=1024).contains(&info.dwNumberOfProcessors) {
+        return None;
+    }
+    let mut cores =
+        vec![PROCESSOR_POWER_INFORMATION::default(); info.dwNumberOfProcessors as usize];
+    unsafe {
+        CallNtPowerInformation(
+            ProcessorInformation,
+            None,
+            0,
+            Some(cores.as_mut_ptr().cast()),
+            size_of_val(&cores[..]) as u32,
+        )
+        .ok()
+        .ok()?;
+    }
+    let mut sum = 0;
+    for (i, c) in cores.iter().enumerate() {
+        if c.Number as usize != i || !(1..=12000).contains(&c.CurrentMhz) {
+            return None;
+        }
+        sum += c.CurrentMhz;
+    }
+    Some(sum / info.dwNumberOfProcessors)
+}
+
+pub fn cpu() -> String {
+    static INFO: OnceLock<String> = OnceLock::new();
+    let name = INFO.get_or_init(|| unsafe {
+        let key = w!("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0");
+        let mut buf = [0u16; 256];
+        let mut len = size_of_val(&buf) as u32;
+        if RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key,
+            w!("ProcessorNameString"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut len),
+        ) == NO_ERROR
+        {
+            text(&buf)
+        } else {
+            String::new()
+        }
+    });
+    let mut lines = Vec::new();
+    if !name.is_empty() {
+        lines.push(name.clone());
+    }
+    if let Some(load) = cpu_usage() {
+        lines.push(format!("Загрузка: {load:.0}%"));
+    }
+    if let Some(speed) = clock_speed() {
+        lines.push(format!("Средняя частота активных ядер: {speed:.2} ГГц").replace('.', ","));
+    } else if let Some(mhz) = windows_mhz() {
+        lines.push(format!("Частота по данным Windows: {mhz} МГц"));
+    }
+    lines.join("\n")
+}
+
+type Device = *mut std::ffi::c_void;
+type Init = unsafe extern "C" fn() -> i32;
+type Handle = unsafe extern "C" fn(u32, *mut Device) -> i32;
+type Name = unsafe extern "C" fn(Device, *mut u8, u32) -> i32;
+type Load = unsafe extern "C" fn(Device, *mut u32) -> i32;
+type Memory = unsafe extern "C" fn(Device, *mut u64) -> i32;
+type Clock = unsafe extern "C" fn(Device, u32, *mut u32) -> i32;
+
+struct Nvml {
+    handle: Handle,
+    name: Option<Name>,
+    load: Option<Load>,
+    memory: Option<Memory>,
+    clock: Option<Clock>,
+    power: Option<Load>,
+    temperature: Option<Clock>,
+}
+
+impl Nvml {
+    fn open() -> Option<Self> {
+        unsafe {
+            let dll = LoadLibraryExW(
+                w!("nvml.dll"),
+                HANDLE::default(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+            .ok()?;
+            let init = GetProcAddress(dll, s!("nvmlInit_v2"));
+            let handle = GetProcAddress(dll, s!("nvmlDeviceGetHandleByIndex_v2"));
+            if let (Some(init), Some(handle)) = (init, handle) {
+                if transmute::<_, Init>(init)() == 0 {
+                    // Keep the module loaded for the lifetime of the cached functions.
+                    return Some(Self {
+                        handle: transmute::<_, Handle>(handle),
+                        name: GetProcAddress(dll, s!("nvmlDeviceGetName"))
+                            .map(|f| transmute::<_, Name>(f)),
+                        load: GetProcAddress(dll, s!("nvmlDeviceGetUtilizationRates"))
+                            .map(|f| transmute::<_, Load>(f)),
+                        memory: GetProcAddress(dll, s!("nvmlDeviceGetMemoryInfo"))
+                            .map(|f| transmute::<_, Memory>(f)),
+                        clock: GetProcAddress(dll, s!("nvmlDeviceGetClockInfo"))
+                            .map(|f| transmute::<_, Clock>(f)),
+                        power: GetProcAddress(dll, s!("nvmlDeviceGetPowerUsage"))
+                            .map(|f| transmute::<_, Load>(f)),
+                        temperature: GetProcAddress(dll, s!("nvmlDeviceGetTemperature"))
+                            .map(|f| transmute::<_, Clock>(f)),
+                    });
+                }
+            }
+            let _ = FreeLibrary(dll);
+            None
+        }
+    }
+}
+
+fn nvidia() -> Option<(&'static Nvml, Device)> {
+    static NVML: OnceLock<Nvml> = OnceLock::new();
+    static RETRY: Mutex<Option<Instant>> = Mutex::new(None);
+    if NVML.get().is_none() {
+        let mut last = RETRY.lock().ok()?;
+        if NVML.get().is_none() {
+            if last.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+                return None;
+            }
+            *last = Some(Instant::now());
+            let _ = NVML.set(Nvml::open()?);
+        }
+    }
+    let api = NVML.get()?;
+    let mut device = std::ptr::null_mut();
+    (unsafe { (api.handle)(0, &mut device) } == 0 && !device.is_null()).then_some((api, device))
+}
+
+pub fn nvidia_temperature() -> Option<i32> {
+    let (api, device) = nvidia()?;
+    let mut temp = 0;
+    (unsafe { (api.temperature?)(device, 0, &mut temp) } == 0 && (1..=125).contains(&temp))
+        .then_some(temp as i32)
+}
+
+pub fn gpu() -> String {
+    let Some((api, device)) = nvidia() else {
+        return String::new();
+    };
+    let mut lines = Vec::new();
+    unsafe {
+        let mut buf = [0u8; 128];
+        if api
+            .name
+            .is_some_and(|f| f(device, buf.as_mut_ptr(), buf.len() as u32) == 0)
+        {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            if end > 0 {
+                lines.push(String::from_utf8_lossy(&buf[..end]).into_owned());
+            }
+        }
+        let mut rates = [0u32; 2]; // nvmlUtilization_t: gpu, memory
+        if api.load.is_some_and(|f| f(device, rates.as_mut_ptr()) == 0) && rates[0] <= 100 {
+            lines.push(format!("Загрузка: {}%", rates[0]));
+        }
+        let mut mhz = 0;
+        if api.clock.is_some_and(|f| f(device, 0, &mut mhz) == 0) && (1..=12000).contains(&mhz) {
+            lines.push(format!("Частота GPU: {mhz} МГц"));
+        }
+        let mut mw = 0;
+        if api.power.is_some_and(|f| f(device, &mut mw) == 0) && (1..=2_000_000).contains(&mw) {
+            lines.push(format!("Мощность GPU: {:.1} Вт", mw as f64 / 1000.0).replace('.', ","));
+        }
+        let mut bytes = [0u64; 3]; // nvmlMemory_t: total, free, used
+        if api
+            .memory
+            .is_some_and(|f| f(device, bytes.as_mut_ptr()) == 0)
+        {
+            let [total, _, used] = bytes;
+            if total > 0 && total != u64::MAX && used <= total {
+                lines.push(format!(
+                    "Видеопамять: {} из {} МиБ",
+                    used >> 20,
+                    total >> 20
+                ));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn interfaces(read: impl FnOnce(&[MIB_IF_ROW2]) -> String) -> String {
+    let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    unsafe {
+        if GetIfTable2(&mut table) != NO_ERROR || table.is_null() {
+            return String::new();
+        }
+        let rows = std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).Table).cast::<MIB_IF_ROW2>(),
+            (*table).NumEntries as usize,
+        );
+        let result = read(rows);
+        FreeMibTable(table.cast());
+        result
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Traffic {
+    luid: u64,
+    received: u64,
+    sent: u64,
+}
+
+fn physical(row: &MIB_IF_ROW2) -> bool {
+    // HardwareInterface is bit 0; FilterInterface is bit 1.
+    row.OperStatus == IfOperStatusUp
+        && row.InterfaceAndOperStatusFlags._bitfield & 3 == 1
+        && !crate::status::active_vpn(row)
+}
+
+fn busiest(current: &[Traffic], old: &[Traffic]) -> Option<(u64, u64)> {
+    current
+        .iter()
+        .filter_map(|now| {
+            let prev = old.iter().find(|t| t.luid == now.luid)?;
+            Some((
+                now.received.checked_sub(prev.received)?,
+                now.sent.checked_sub(prev.sent)?,
+            ))
+        })
+        .max_by_key(|(rx, tx)| rx.saturating_add(*tx))
+}
+
+fn speed(bytes: u64, seconds: f64) -> String {
+    let kbps = bytes as f64 * 8.0 / seconds / 1000.0;
+    if kbps >= 1000.0 {
+        format!("{:.2} Мбит/с", kbps / 1000.0)
+    } else {
+        format!("{kbps:.1} кбит/с")
+    }
+}
+
+type Rates = (Instant, u64, u64);
+static RATES: Mutex<Option<Rates>> = Mutex::new(None);
+static LAST: Samples<Vec<Traffic>> = Samples::new();
+
+pub fn reset_traffic() {
+    if let Ok(mut last) = LAST.0.lock() {
+        *last = None;
+    }
+    if let Ok(mut rates) = RATES.lock() {
+        *rates = None;
+    }
+    crate::history::clear(crate::history::Series::Traffic);
+    crate::probe::invalidate();
+}
+
+pub fn traffic(rows: &[MIB_IF_ROW2]) {
+    let current: Vec<_> = rows
+        .iter()
+        .filter(|row| physical(row))
+        .map(|row| Traffic {
+            luid: unsafe { row.InterfaceLuid.Value },
+            received: row.InOctets,
+            sent: row.OutOctets,
+        })
+        .collect();
+    let rates = LAST.update(current.clone()).and_then(|(old, dt)| {
+        if old.len() != current.len()
+            || old
+                .iter()
+                .any(|o| !current.iter().any(|c| c.luid == o.luid))
+        {
+            crate::probe::invalidate();
+            crate::history::clear(crate::history::Series::Traffic);
+        }
+        if dt < 0.25 {
+            return None;
+        }
+        let (rx, tx) = busiest(&current, &old)?;
+        let rate = |bytes: u64| (bytes as f64 / dt).round() as u64;
+        let (rx, tx) = (rate(rx), rate(tx));
+        crate::history::add(crate::history::Series::Traffic, [rx, tx]);
+        Some((Instant::now(), rx, tx))
+    });
+    if let Ok(mut last) = RATES.lock() {
+        *last = rates;
+    }
+}
+
+pub fn internet() -> String {
+    let Some((_, rx, tx)) = RATES
+        .lock()
+        .ok()
+        .and_then(|r| *r)
+        .filter(|(at, _, _)| at.elapsed() < Duration::from_secs(3))
+    else {
+        return String::new();
+    };
+    format!("Загрузка: {}\nОтдача: {}", speed(rx, 1.0), speed(tx, 1.0)).replace('.', ",")
+}
+
+fn client(alias: &str, description: &str) -> Option<&'static str> {
+    let names = format!("{alias} {description}").to_ascii_lowercase();
+    let words = names.split(|c: char| !c.is_ascii_alphanumeric());
+    for (marker, name) in [
+        ("quattro", "Quattro"),
+        ("happ", "Happ"),
+        ("happtun", "Happ"),
+        ("incy", "Incy"),
+        ("incytun", "Incy"),
+        ("v2raytun", "v2rayTun"),
+        ("tailscale", "Tailscale"),
+        ("nordlynx", "NordVPN"),
+        ("nordvpn", "NordVPN"),
+        ("protonvpn", "Proton VPN"),
+        ("expressvpn", "ExpressVPN"),
+        ("mullvad", "Mullvad"),
+        ("surfshark", "Surfshark"),
+        ("amneziavpn", "AmneziaVPN"),
+        ("anyconnect", "Cisco AnyConnect"),
+        ("globalprotect", "GlobalProtect"),
+        ("softether", "SoftEther"),
+        ("openvpn", "OpenVPN"),
+    ] {
+        if words.clone().any(|word| word == marker) {
+            return Some(name);
+        }
+    }
+    if names.contains("cloudflare warp") {
+        Some("Cloudflare WARP")
+    } else if names.contains("outline-tun") {
+        Some("Outline")
+    } else if names.contains("v2ray-tun") || names.contains("v2ray tun") {
+        Some("v2rayTun")
+    } else {
+        None
+    }
+}
+
+pub fn vpn() -> String {
+    interfaces(|rows| {
+        let Some(row) = rows.iter().find(|row| crate::status::active_vpn(row)) else {
+            return String::new();
+        };
+        let alias = text(&row.Alias);
+        let description = text(&row.Description);
+        let adapter = if alias.is_empty() {
+            &description
+        } else {
+            &alias
+        };
+        match client(&alias, &description) {
+            Some(name) if !adapter.eq_ignore_ascii_case(name) => {
+                format!("Адаптер: {adapter}\nКлиент: {name}")
+            }
+            _ => format!("Адаптер: {adapter}"),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_includes_boost_and_rejects_bad_samples() {
+        assert_eq!(ghz(2400.0, 185.0), Some(4.44));
+        assert_eq!(ghz(2400.0, 50.0), Some(1.2));
+        assert_eq!(ghz(0.0, 100.0), None);
+        assert_eq!(ghz(2400.0, f64::NAN), None);
+    }
+
+    #[test]
+    #[ignore = "requires Windows performance counters"]
+    fn live_clock() {
+        eprintln!("Windows P-state: {:?} MHz", windows_mhz());
+        let _ = clock_speed();
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_secs(1));
+            let speed = clock_speed().expect("No processor performance data");
+            eprintln!("Windows active cores: {speed:.3} GHz");
+        }
+    }
+
+    #[test]
+    fn cpu_uses_deltas_and_rejects_bad_samples() {
+        assert_eq!(usage((80, 200), (5, 100)), Some(25.0));
+        assert_eq!(usage((5, 100), (5, 100)), None);
+        assert_eq!(usage((0, 110), (5, 100)), None);
+    }
+
+    #[test]
+    fn traffic_matches_interfaces_and_ignores_resets() {
+        let sample = |luid, received, sent| Traffic {
+            luid,
+            received,
+            sent,
+        };
+        let old = [sample(1, 100, 50), sample(2, 0, 0)];
+        let new = [sample(2, 40, 10), sample(1, 160, 51), sample(3, 900, 0)];
+        assert_eq!(busiest(&new, &old), Some((60, 1)));
+        assert_eq!(busiest(&[sample(1, 0, 90)], &old), None);
+        assert_eq!(speed(250_000, 2.0), "1.00 Мбит/с");
+    }
+
+    #[test]
+    fn vpn_is_excluded_even_with_hardware_flag() {
+        let mut row = MIB_IF_ROW2::default();
+        row.OperStatus = IfOperStatusUp;
+        assert!(!physical(&row));
+        row.InterfaceAndOperStatusFlags._bitfield = 1;
+        assert!(physical(&row));
+        for (dst, ch) in row.Alias.iter_mut().zip("Happ-TUN".encode_utf16()) {
+            *dst = ch;
+        }
+        assert!(!physical(&row));
+        assert_eq!(client(&text(&row.Alias), "Wintun"), Some("Happ"));
+        assert_eq!(client("Office", "Wintun"), None);
+    }
+}

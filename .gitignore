@@ -1,0 +1,13 @@
+# Build outputs and downloaded dependencies
+/ComfyTray.exe
+/ComfyTraySensor.exe
+/native/target/
+/hardware/dist/
+/hardware/HardwareSetup.exe
+/hardware/HidSharp.zip
+/hardware/LibreHardwareMonitor.zip
+/setup/output/
+
+# Local optional Ryzen module and exported settings
+/native/resources/AMDFamily17.bin
+*.comfytray
