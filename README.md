@@ -1,6 +1,6 @@
 # ComfyTray
 
-ComfyTray целиком создан с помощью **GPT-6.3**.
+ComfyTray создан с помощью **GPT-6.3**.
 
 **[Поблагодарить автора на Boosty](https://boosty.to/z3nith/donate)**
 
