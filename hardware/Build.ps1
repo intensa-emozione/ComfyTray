@@ -35,6 +35,8 @@ foreach ($file in 'LICENSE','THIRD-PARTY-NOTICES.txt','Sources.txt') {
 $exe = 'ComfyTrayHardware.exe'
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ "/out:$stage\$exe" "/reference:$stage\LibreHardwareMonitorLib.dll" "$PSScriptRoot\Hardware.cs"
 if ($LASTEXITCODE) { throw 'Compilation failed' }
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ "/out:$stage\ComfyTrayMonitor.exe" "/reference:$stage\LibreHardwareMonitorLib.dll" "$PSScriptRoot\Monitor.cs"
+if ($LASTEXITCODE) { throw 'Monitor compilation failed' }
 if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
 Move-Item -LiteralPath $stage -Destination $out
 Get-ChildItem -LiteralPath $out -File | Sort-Object Name | ForEach-Object {

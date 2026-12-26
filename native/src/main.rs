@@ -306,7 +306,7 @@ fn accent_color(accent: Accent) -> COLORREF {
             ],
         ),
         Accent::Cpu(Some(t)) | Accent::Gpu(Some(t)) => gradient(
-            t,
+            t + 90 - settings::limit(matches!(accent, Accent::Cpu(_))),
             &[
                 (35, rgb(135, 177, 236)),
                 (55, rgb(133, 205, 209)),

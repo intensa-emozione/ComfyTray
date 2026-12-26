@@ -1,4 +1,4 @@
-﻿#define Version "3.8.0"
+﻿#define Version "3.9.0"
 #define StartupName "ComfyTray (Setup)"
 #ifndef InputDir
   #define InputDir ".."
@@ -32,11 +32,13 @@ Name: "hardware"; Description: "Температуры CPU и GPU через Paw
 
 [Files]
 Source: "{#InputDir}\ComfyTray.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#InputDir}\hardware\dist\*"; Excludes: "ComfyTrayHardware.exe"; DestDir: "{app}\Monitor"; Flags: ignoreversion
 Source: "..\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#InputDir}\hardware\HardwareSetup.exe"; Flags: dontcopy
 Source: "Verify-PawnIO.ps1"; Flags: dontcopy
 
 [Icons]
+Name: "{userprograms}\ComfyTray\Мониторинг"; Filename: "{app}\Monitor\ComfyTrayMonitor.exe"
 Name: "{userprograms}\ComfyTray\ComfyTray"; Filename: "{app}\ComfyTray.exe"; Parameters: "--start"
 Name: "{userprograms}\ComfyTray\Настройки"; Filename: "{app}\ComfyTray.exe"; Parameters: "--settings"
 Name: "{userstartup}\{#StartupName}"; Filename: "{app}\ComfyTray.exe"; Parameters: "--start"; WorkingDir: "{app}"; Tasks: autostart; Check: not HasPortableStartupShortcut

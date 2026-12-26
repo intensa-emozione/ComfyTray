@@ -1,4 +1,4 @@
-# Установщик ComfyTray 3.8.0
+# Установщик ComfyTray 3.9.0
 
 [README проекта](../README.md)
 
@@ -9,7 +9,7 @@
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\Build.ps1
 ```
 
-Результат: `setup\output\ComfyTray-Setup-3.8.0.exe`. Скрипт выводит SHA-256.
+Результат: `setup\output\ComfyTray-Setup-3.9.0.exe`. Скрипт выводит SHA-256.
 Подпись выпуска сертификатом разработчика не настроена.
 
 Скрипт использует `%LOCALAPPDATA%\Temp\opencode\IS711\ISCC.exe`.
