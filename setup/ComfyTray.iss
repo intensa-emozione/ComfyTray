@@ -1,4 +1,5 @@
-﻿#define Version "3.7.2"
+﻿#define Version "3.8.0"
+#define StartupName "ComfyTray (Setup)"
 #ifndef InputDir
   #define InputDir ".."
 #endif
@@ -14,7 +15,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64os
 DefaultDirName={localappdata}\Programs\ComfyTray
 DisableProgramGroupPage=yes
-UsePreviousTasks=no
+UsePreviousTasks=yes
 RestartApplications=no
 UninstallDisplayIcon={app}\ComfyTray.exe
 OutputDir=output
@@ -26,16 +27,22 @@ Compression=lzma2
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Tasks]
-Name: "hardware"; Description: "Температуры CPU и GPU через PawnIO (для учётной записи администратора)"; GroupDescription: "Дополнительно:"; Flags: unchecked; Check: not WizardSilent
+Name: "autostart"; Description: "Запускать ComfyTray при входе в Windows"; GroupDescription: "Дополнительно:"; Flags: unchecked
+Name: "hardware"; Description: "Температуры CPU и GPU через PawnIO (для учётной записи администратора)"; GroupDescription: "Дополнительно:"; Flags: unchecked checkedonce; Check: not WizardSilent
 
 [Files]
 Source: "{#InputDir}\ComfyTray.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#InputDir}\hardware\HardwareSetup.exe"; Flags: dontcopy
 Source: "Verify-PawnIO.ps1"; Flags: dontcopy
 
 [Icons]
 Name: "{userprograms}\ComfyTray\ComfyTray"; Filename: "{app}\ComfyTray.exe"; Parameters: "--start"
 Name: "{userprograms}\ComfyTray\Настройки"; Filename: "{app}\ComfyTray.exe"; Parameters: "--settings"
+Name: "{userstartup}\{#StartupName}"; Filename: "{app}\ComfyTray.exe"; Parameters: "--start"; WorkingDir: "{app}"; Tasks: autostart; Check: not HasPortableStartupShortcut
+
+[InstallDelete]
+Type: files; Name: "{userstartup}\{#StartupName}.lnk"; Tasks: not autostart
 
 [Run]
 Filename: "{app}\ComfyTray.exe"; Parameters: "--start"; Flags: nowait
@@ -44,6 +51,11 @@ Filename: "{app}\ComfyTray.exe"; Parameters: "--start"; Flags: nowait
 Filename: "{app}\ComfyTray.exe"; Parameters: "--stop"; Flags: skipifdoesntexist; RunOnceId: "Stop"
 
 [Code]
+function HasPortableStartupShortcut: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{userstartup}\ComfyTray.lnk'));
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   I: Integer;

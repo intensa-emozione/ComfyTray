@@ -1,6 +1,9 @@
 //! Peripheral battery telemetry from Windows and specific USB receivers.
 mod ble;
 mod hidpp;
+mod razer;
+mod standard;
+mod usb;
 use std::{
     collections::HashMap,
     sync::Mutex,
@@ -144,7 +147,7 @@ pub fn readings() -> Vec<(String, u8)> {
             let source = if index < bluetooth_count {
                 "Bluetooth"
             } else {
-                "USB-ресивер"
+                "USB"
             };
             if let Some(r) = sources.iter_mut().find(|r| r.name == *name) {
                 if r.source != source {
@@ -373,15 +376,38 @@ impl Handle {
     }
 
     fn caps(&self) -> Option<HIDP_CAPS> {
-        unsafe {
-            let mut pp = PHIDP_PREPARSED_DATA::default();
-            if !HidD_GetPreparsedData(self.0, &mut pp).as_bool() {
-                return None;
-            }
+        self.with_preparsed(|pp| unsafe {
             let mut caps = HIDP_CAPS::default();
             let status = HidP_GetCaps(pp, &mut caps);
-            let _ = HidD_FreePreparsedData(pp);
             (status == HIDP_STATUS_SUCCESS).then_some(caps)
+        })
+    }
+
+    fn with_preparsed<T>(&self, read: impl FnOnce(PHIDP_PREPARSED_DATA) -> Option<T>) -> Option<T> {
+        let mut data = PHIDP_PREPARSED_DATA::default();
+        if !unsafe { HidD_GetPreparsedData(self.0, &mut data) }.as_bool() {
+            return None;
+        }
+        let value = read(data);
+        let _ = unsafe { HidD_FreePreparsedData(data) };
+        value
+    }
+
+    fn set_feature(&self, report: &[u8]) -> Option<()> {
+        unsafe { HidD_SetFeature(self.0, report.as_ptr().cast(), report.len() as u32) }
+            .as_bool()
+            .then_some(())
+    }
+
+    fn feature(&self, id: u8, len: usize) -> Option<Vec<u8>> {
+        let mut report = vec![0; len];
+        *report.first_mut()? = id;
+        if unsafe { HidD_GetFeature(self.0, report.as_mut_ptr().cast(), len as u32) }.as_bool()
+            && report[0] == id
+        {
+            Some(report)
+        } else {
+            None
         }
     }
 
@@ -439,9 +465,18 @@ impl Handle {
         &self,
         request: &[u8],
         input_len: u16,
+        parse: impl FnMut(&[u8]) -> Option<T>,
+    ) -> Option<T> {
+        self.query_until(request, input_len, Instant::now() + QUERY_TIMEOUT, parse)
+    }
+
+    fn query_until<T>(
+        &self,
+        request: &[u8],
+        input_len: u16,
+        deadline: Instant,
         mut parse: impl FnMut(&[u8]) -> Option<T>,
     ) -> Option<T> {
-        let deadline = Instant::now() + QUERY_TIMEOUT;
         if self.io(Transfer::Write(request), deadline)? != request.len() {
             return None;
         }
@@ -510,16 +545,12 @@ fn usb_readings(out: &mut Vec<(String, u8)>) {
             )
         },
     );
+    let mut additional = HashMap::<String, (u8, bool)>::new();
     for raw in strings(&paths) {
-        // Skip unrelated vendors cheaply. Interface and collection numbers vary;
-        // confirm the actual HID attributes and report layout before any command.
         let path_string = String::from_utf16_lossy(raw).to_ascii_lowercase();
-        if !["vid_046d", "vid_373b", "vid_3151"]
-            .iter()
-            .any(|vid| path_string.contains(*vid))
-        {
+        let Some((vendor, product, interface)) = usb_ids(&path_string) else {
             continue;
-        }
+        };
         let path = PCWSTR(raw.as_ptr());
         let Some(meta) = Handle::open(path, 0) else {
             continue;
@@ -528,7 +559,9 @@ fn usb_readings(out: &mut Vec<(String, u8)>) {
             Size: std::mem::size_of::<HIDD_ATTRIBUTES>() as u32,
             ..Default::default()
         };
-        if !unsafe { HidD_GetAttributes(meta.0, &mut attrs) }.as_bool() {
+        if !unsafe { HidD_GetAttributes(meta.0, &mut attrs) }.as_bool()
+            || (attrs.VendorID, attrs.ProductID) != (vendor, product)
+        {
             continue;
         }
         let Some(caps) = meta.caps() else { continue };
@@ -558,8 +591,32 @@ fn usb_readings(out: &mut Vec<(String, u8)>) {
             if let Some(pct) = rongyuan_keyboard_battery(&meta, caps.FeatureReportByteLength) {
                 out.push(("Wireless keyboard".into(), pct));
             }
+        } else if usb::known(vendor, product) {
+            if let Some((name, pct, cable)) = usb::read(path, &meta, vendor, product, interface, &caps) {
+                let entry = additional.entry(name).or_insert((pct, cable));
+                if cable && !entry.1 {
+                    *entry = (pct, true);
+                }
+            }
+        } else if let Some((name, pct)) = standard::read(&meta, &caps) {
+            additional.entry(name).or_insert((pct, false));
         }
     }
+    out.extend(additional.into_iter().map(|(name, (pct, _))| (name, pct)));
+}
+
+fn usb_ids(path: &str) -> Option<(u16, u16, u8)> {
+    // Bluetooth HID paths are enumerated by the same API. A USB interface
+    // starts with its USB VID/PID, not a Bluetooth service GUID.
+    let hardware = path.strip_prefix(r"\\?\hid#")?.split('#').next()?;
+    let mut segments = hardware.split('&');
+    let vendor = u16::from_str_radix(segments.next()?.strip_prefix("vid_")?, 16).ok()?;
+    let product = u16::from_str_radix(segments.next()?.strip_prefix("pid_")?, 16).ok()?;
+    let interface = match segments.find_map(|part| part.strip_prefix("mi_")) {
+        Some(value) => u8::from_str_radix(value, 16).ok()?,
+        None => 0,
+    };
+    Some((vendor, product, interface))
 }
 
 // PRO X 2 legacy battery request, as documented by Sapd/HeadsetControl's
@@ -691,6 +748,14 @@ fn rongyuan_keyboard_reply(reply: &[u8]) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_paths_distinguish_interfaces_and_bluetooth_services() {
+        assert_eq!(usb_ids(r"\\?\hid#vid_1532&pid_0290&mi_02&col01#7&abcd"), Some((0x1532, 0x0290, 2)));
+        assert_eq!(usb_ids(r"\\?\hid#vid_046d&pid_c548#7&abcd"), Some((0x046d, 0xc548, 0)));
+        assert_eq!(usb_ids(r"\\?\hid#{00001812-0000-1000-8000-00805f9b34fb}_vid&00021532_pid&0290#7&abcd"), None);
+        assert_eq!(usb_ids(r"\\?\hid#vid_1532&pid_0290&mi_invalid#7&abcd"), None);
+    }
 
     #[test]
     fn projection_requires_stable_discharge_and_restarts_after_a_gap_or_charge() {

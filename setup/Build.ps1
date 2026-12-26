@@ -3,6 +3,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$version = [regex]::Match((Get-Content "$PSScriptRoot\ComfyTray.iss" -Raw),'#define Version "([\d.]+)"').Groups[1].Value
+if (!$version) { throw 'Missing setup version' }
+$installerPath = "$PSScriptRoot\output\ComfyTray-Setup-$version.exe"
 
 function Confirm-Publisher([string]$Path) {
     $sig = Get-AuthenticodeSignature -LiteralPath $Path
@@ -36,5 +39,5 @@ Confirm-Publisher $ISCC
 if ($LASTEXITCODE) { throw "ISCC hardware: $LASTEXITCODE" }
 & $ISCC /Q "$PSScriptRoot\ComfyTray.iss"
 if ($LASTEXITCODE) { throw "ISCC: $LASTEXITCODE" }
-& "$PSScriptRoot\Test-Privacy.ps1" -Path "$root\hardware\HardwareSetup.exe","$PSScriptRoot\output\ComfyTray-Setup-3.7.2.exe"
-Get-FileHash -LiteralPath "$PSScriptRoot\output\ComfyTray-Setup-3.7.2.exe" | Format-List
+& "$PSScriptRoot\Test-Privacy.ps1" -Path "$root\hardware\HardwareSetup.exe",$installerPath
+Get-FileHash -LiteralPath $installerPath | Format-List

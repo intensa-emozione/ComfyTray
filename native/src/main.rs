@@ -58,8 +58,16 @@ enum Device {
 }
 fn device(name: &str) -> Device {
     let name = name.to_lowercase();
-    if name.ends_with("(mouse)")
-        || [
+    for (suffix, kind) in [
+        (" (mouse)", Device::Mouse),
+        (" (keyboard)", Device::Keyboard),
+        (" (headset)", Device::Headset),
+    ] {
+        if name.ends_with(suffix) {
+            return kind;
+        }
+    }
+    if [
             "mx master",
             "mx anywhere",
             "mx vertical",
@@ -74,8 +82,7 @@ fn device(name: &str) -> Device {
     {
         return Device::Mouse;
     }
-    if name.ends_with("(keyboard)")
-        || ["mx keys", "mx mechanical", "keychron", "numpad"]
+    if ["mx keys", "mx mechanical", "keychron", "nuphy wh80", "numpad"]
             .iter()
             .any(|key| name.contains(key))
     {
@@ -89,6 +96,7 @@ fn device(name: &str) -> Device {
         "earbuds",
         "galaxy buds",
         "freebuds",
+        "inzone buds",
         "wf-1000",
         "wh-1000",
         "\u{0433}\u{0430}\u{0440}\u{043d}\u{0438}\u{0442}\u{0443}\u{0440}",
