@@ -1,4 +1,4 @@
-# ComfyTray
+# ComfyTray 3.8.0
 
 ComfyTray создан с помощью **GPT-6.3**.
 
@@ -8,7 +8,12 @@ ComfyTray создан с помощью **GPT-6.3**.
 
 ![ComfyTray на панели задач Windows 11: заряд устройств, температуры, сеть, раскладка и часы](Icons.png)
 
-**[Скачать последний выпуск ComfyTray для Windows 11 x64](https://github.com/intensa-emozione/ComfyTray/releases/latest)** · [Сообщить о проблеме](https://github.com/intensa-emozione/ComfyTray/issues/new)
+**[Скачать ComfyTray 3.8.0 для Windows 11 x64](https://github.com/intensa-emozione/ComfyTray/releases/tag/v3.8.0)** · [Сообщить о проблеме](https://github.com/intensa-emozione/ComfyTray/issues/new)
+
+**Что нового в 3.8.0**  
+Панель теперь показывает заряд большего числа гарнитур, мышей и клавиатур через USB-приёмники и кабели. Добавлены модели Razer, SteelSeries, HyperX, Corsair, Sony, ASUS ROG, CHERRY, NuPhy и других марок. Для устройств со стандартным полем HID Battery Strength программа читает заряд напрямую. [Проверить модель и способ подключения](docs/peripherals.md)
+
+## Возможности
 
 - Заряд совместимых Bluetooth-устройств и USB-периферии с подсветкой низкого заряда. [Список устройств](docs/peripherals.md).
 - Температуры CPU и GPU, десятиминутные графики и мощность CPU в ваттах при наличии датчика.
