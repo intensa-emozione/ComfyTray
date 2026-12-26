@@ -1,4 +1,4 @@
-﻿#define Version "3.9.7"
+﻿#define Version "3.9.8"
 #define StartupName "ComfyTray (Setup)"
 #ifndef InputDir
   #define InputDir ".."

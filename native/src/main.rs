@@ -364,6 +364,7 @@ struct Widget {
     scale: i32,
     style: Style,
     clock_mask: i32,
+    clock_strip: Vec<u32>,
     highlight: bool,
     animate: bool,
 }
@@ -528,7 +529,7 @@ unsafe fn refresh(hwnd: HWND, bar: HWND, primary: bool) {
         }
     }
     let desired = rect(left, top, right, panel.bottom);
-    let background = taskbar_color(bar, desired, dpi, Panel(hwnd));
+    let (background, clock_strip) = taskbar_colors(bar, desired, dpi, Panel(hwnd), clock_mask);
     let highlight = labels.iter().any(|p| alerts::active(p.accent)) && settings::alerts_enabled();
     let new_view = Widget {
         bounds: desired,
@@ -537,6 +538,7 @@ unsafe fn refresh(hwnd: HWND, bar: HWND, primary: bool) {
         scale: dpi,
         style,
         clock_mask,
+        clock_strip,
         highlight,
         animate: highlight && preferences::waves(),
     };
@@ -781,41 +783,143 @@ fn card_inset(height: i32, dpi: i32) -> i32 {
     ((height - px(30, dpi)) / 2).max(px(2, dpi)).min(height / 4)
 }
 
-unsafe fn taskbar_color(bar: HWND, dest: RECT, dpi: i32, panel: Panel) -> COLORREF {
-    let previous = panel.with(|p| {
+fn strip_info(width: i32) -> BITMAPINFO {
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = 1;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info
+}
+
+// DIB pixels use BGR byte order. Smooth the acrylic grain without losing
+// the horizontal gradient, and never punch holes through the native clock.
+fn smooth_strip(pixels: &mut [u32], key: COLORREF) {
+    let transparent = key.0.swap_bytes() >> 8;
+    for block in pixels.chunks_mut(5) {
+        let mut color = 0;
+        for shift in [0, 8, 16] {
+            let sum: u32 = block.iter().map(|p| (p >> shift) & 255u32).sum();
+            color |= ((sum + block.len() as u32 / 2) / block.len() as u32) << shift;
+        }
+        block.fill(if color == transparent {
+            color ^ 1
+        } else {
+            color
+        });
+    }
+}
+
+unsafe fn clock_background(dc: HDC, bar: HWND, dest: RECT, width: i32, key: COLORREF) -> Vec<u32> {
+    if width <= 0 {
+        return Vec::new();
+    }
+    // The bottom edge stays transparent in every design. Sample only this
+    // exposed row, never the existing mask, the date or the adjacent bell.
+    let x = dest.right - width;
+    let y = dest.bottom - 2;
+    if [x, dest.right - 1]
+        .iter()
+        .any(|&x| GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) != bar)
+    {
+        return Vec::new();
+    }
+    let mem = CreateCompatibleDC(dc);
+    if mem.is_invalid() {
+        return Vec::new();
+    }
+    let bitmap = CreateCompatibleBitmap(dc, width, 1);
+    let mut pixels = Vec::new();
+    if !bitmap.is_invalid() {
+        let old = SelectObject(mem, bitmap);
+        let copied = BitBlt(mem, 0, 0, width, 1, dc, x, y, SRCCOPY).is_ok();
+        SelectObject(mem, old);
+        if copied {
+            pixels.resize(width as usize, 0u32);
+            if GetDIBits(
+                dc,
+                bitmap,
+                0,
+                1,
+                Some(pixels.as_mut_ptr().cast()),
+                &mut strip_info(width),
+                DIB_RGB_COLORS,
+            ) == 1
+            {
+                smooth_strip(&mut pixels, key);
+            } else {
+                pixels.clear();
+            }
+        }
+        let _ = DeleteObject(bitmap);
+    }
+    let _ = DeleteDC(mem);
+    pixels
+}
+
+unsafe fn taskbar_colors(
+    bar: HWND,
+    dest: RECT,
+    dpi: i32,
+    panel: Panel,
+    width: i32,
+) -> (COLORREF, Vec<u32>) {
+    let (previous, same_position) = panel.with(|p| {
         let v = p.borrow();
-        if v.scale == 0 {
+        let same = v.scale == dpi
+            && v.bounds.right == dest.right
+            && v.bounds.bottom == dest.bottom
+            && v.clock_mask == width;
+        let color = if v.scale == 0 {
             COLORREF(0x1c1c1c)
         } else {
             v.background
-        }
+        };
+        (
+            (
+                color,
+                if same {
+                    v.clock_strip.clone()
+                } else {
+                    Vec::new()
+                },
+            ),
+            same,
+        )
     });
     // Reading the desktop forces a GPU synchronization. Temperatures change
     // frequently, whereas taskbar color is stable between theme changes.
     let key = panel.0 .0 as usize;
-    if COLORS.with(|c| {
-        c.borrow()
-            .get(&key)
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
-    }) {
+    if same_position
+        && COLORS.with(|c| {
+            c.borrow()
+                .get(&key)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+        })
+    {
         return previous;
     }
     let point = POINT {
         x: dest.left - px(8, dpi),
         y: dest.bottom - px(3, dpi),
     };
-    if GetAncestor(WindowFromPoint(point), GA_ROOT) != bar {
+    let dc = GetDC(None);
+    let mut color = previous.0;
+    if GetAncestor(WindowFromPoint(point), GA_ROOT) == bar {
+        let sample = GetPixel(dc, point.x, point.y);
+        if sample.0 != u32::MAX {
+            color = sample;
+        }
+    }
+    let strip = clock_background(dc, bar, dest, width, transparent_key(color));
+    ReleaseDC(None, dc);
+    if width > 0 && strip.is_empty() {
+        COLORS.with(|c| c.borrow_mut().remove(&key));
         return previous;
     }
-    let dc = GetDC(None);
-    let sample = GetPixel(dc, point.x, point.y);
-    ReleaseDC(None, dc);
-    if sample.0 == u32::MAX {
-        previous
-    } else {
-        COLORS.with(|c| c.borrow_mut().insert(key, Instant::now()));
-        sample
-    }
+    COLORS.with(|c| c.borrow_mut().insert(key, Instant::now()));
+    (color, strip)
 }
 
 // GDI antialiases text and icons against the transparent color in the
@@ -1342,10 +1446,29 @@ unsafe fn paint(hwnd: HWND, panel: Panel) {
         // Keep Explorer's taskbar edges visible. Only mask the native clock
         // behind our date and time, including text outside the rounded card.
         if view.clock_mask > 0 {
-            let mask = CreateSolidBrush(view.background);
             let margin = px(3, view.scale).min(h / 8);
-            FillRect(mem, &rect(w - view.clock_mask, margin, w, h - margin), mask);
-            let _ = DeleteObject(mask);
+            let width = view.clock_mask;
+            if view.clock_strip.len() != width as usize
+                || StretchDIBits(
+                    mem,
+                    w - width,
+                    margin,
+                    width,
+                    h - 2 * margin,
+                    0,
+                    0,
+                    width,
+                    1,
+                    Some(view.clock_strip.as_ptr().cast()),
+                    &strip_info(width),
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                ) <= 0
+            {
+                let mask = CreateSolidBrush(view.background);
+                FillRect(mem, &rect(w - width, margin, w, h - margin), mask);
+                let _ = DeleteObject(mask);
+            }
         }
         draw_row(
             mem,
@@ -1378,6 +1501,16 @@ mod window_message_tests {
             assert_eq!(key.0 & 0xFFFF, background.0 & 0xFFFF);
             assert_eq!((key.0 >> 16).abs_diff(background.0 >> 16), 1);
         }
+    }
+
+    #[test]
+    fn clock_strip_tracks_local_color_without_transparent_pixels() {
+        let mut row = [0xff112233, 0x112234, 0x112232, 0x112233, 0x112233, 0x553320];
+        smooth_strip(&mut row, rgb(17, 34, 51));
+        assert_eq!(
+            row,
+            [0x112232, 0x112232, 0x112232, 0x112232, 0x112232, 0x553320]
+        );
     }
 
     #[test]

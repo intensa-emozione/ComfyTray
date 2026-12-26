@@ -3,8 +3,8 @@
 SetupIconFile=..\native\resources\ComfyTray.ico
 AppId={{02A8BA06-47E0-466C-BCBB-94429686DDCA}
 AppName=ComfyTray Hardware
-AppVersion=3.9.7
-VersionInfoVersion=3.9.7.0
+AppVersion=3.9.8
+VersionInfoVersion=3.9.8.0
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
