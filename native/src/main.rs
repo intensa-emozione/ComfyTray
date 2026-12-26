@@ -366,6 +366,7 @@ thread_local! {
     static VIEWS: RefCell<std::collections::HashMap<usize, std::rc::Rc<RefCell<Widget>>>> = RefCell::new(Default::default());
     static PANELS: RefCell<Vec<(HWND, bool, HWND)>> = const { RefCell::new(Vec::new()) };
     static OWNER: std::cell::Cell<HWND> = std::cell::Cell::new(HWND::default());
+    static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static SHELL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static COLORS: RefCell<std::collections::HashMap<usize, Instant>> = RefCell::new(Default::default());
 }
@@ -658,7 +659,11 @@ unsafe fn styled_layout(
             1 => px(4, dpi),
             _ => px(3, dpi),
         };
-        let (mut labels, width) = measure_row(&items, h, dpi, pad, row_style);
+        let (mut labels, mut width) = measure_row(&items, h, dpi, pad, row_style, true);
+        if width > available {
+            // Keep the original compact layout on crowded taskbars.
+            (labels, width) = measure_row(&items, h, dpi, pad, row_style, false);
+        }
         if width <= available {
             let mut names = full_titles.into_iter();
             for pill in &mut labels {
@@ -678,6 +683,7 @@ unsafe fn measure_row(
     dpi: i32,
     outer: i32,
     style: Style,
+    reserve_value_width: bool,
 ) -> (Vec<Pill>, i32) {
     let gap = group_gap(dpi);
     // Two neighbouring entries each contribute half of the visual gap.
@@ -706,7 +712,20 @@ unsafe fn measure_row(
         };
         let label = measure_text(meter, title) + label_gap(title, dpi);
         SelectObject(meter, fonts.value);
-        let value_width = measure_text(meter, value);
+        let mut value_width = measure_text(meter, value);
+        if reserve_value_width {
+            let reserve = match accent {
+                Accent::Battery(_) => "99%!",
+                Accent::Cpu(_) | Accent::Gpu(_) => "125°C",
+                _ => "",
+            };
+            if !reserve.is_empty() {
+                value_width = value_width.max(measure_text(meter, reserve));
+                if matches!(accent, Accent::Battery(_)) {
+                    value_width = value_width.max(measure_text(meter, "100%"));
+                }
+            }
+        }
         SelectObject(meter, fonts.title);
         let width = icon.map_or(0, |(_, w)| w + content_gap(dpi)) + label + value_width + 2 * outer;
         let accent = *accent;
@@ -1301,6 +1320,14 @@ unsafe fn update_panels(force: bool) {
     }
 }
 
+unsafe fn refresh_shell_layout() {
+    settings::invalidate();
+    tooltip::dismiss();
+    COLORS.with(|c| c.borrow_mut().clear());
+    space::rescan();
+    update_panels(true);
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let owner = OWNER.with(|o| o.get());
     if owner == hwnd {
@@ -1364,16 +1391,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 mirror::schedule_clock(hwnd);
                 update_panels(true);
             }
+            m if m != 0 && m == TASKBAR_CREATED.with(|id| id.get()) => {
+                refresh_shell_layout();
+            }
             WM_DISPLAYCHANGE
             | WM_SETTINGCHANGE
             | WM_THEMECHANGED
             | WM_DPICHANGED
             | WM_DPICHANGED_AFTERPARENT => {
-                settings::invalidate();
-                tooltip::dismiss();
-                COLORS.with(|c| c.borrow_mut().clear());
-                space::rescan();
-                update_panels(true)
+                refresh_shell_layout();
             }
             mirror::SENSORS_UPDATED => {
                 mirror::record_temperatures();
@@ -1499,6 +1525,7 @@ fn main() {
             return;
         };
         OWNER.with(|o| o.set(hwnd));
+        TASKBAR_CREATED.with(|id| id.set(RegisterWindowMessageW(w!("TaskbarCreated"))));
         tooltip::start(instance, hwnd);
         let hook = settings::listen();
         if arg == "--settings" {
@@ -1562,6 +1589,27 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metric_cards_keep_their_bounds_as_readings_change() {
+        for dpi in [96, 120, 144, 192] {
+            let render = |charge: u8, temp: i32| {
+                let items = vec![
+                    (
+                        "Mouse".into(),
+                        format!("{charge}%{}", if charge < 20 { "!" } else { "" }),
+                        Accent::Battery(charge),
+                    ),
+                    ("CPU".into(), format!("{temp}°C"), Accent::Cpu(Some(temp))),
+                ];
+                let (labels, width) = unsafe { layout(items, px(500, dpi), px(48, dpi), dpi) };
+                assert_eq!(labels.len(), 2);
+                (labels.into_iter().map(|pill| pill.bounds).collect::<Vec<_>>(), width)
+            };
+            assert_eq!(render(9, 8), render(100, 105));
+            assert_eq!(render(19, 84), render(80, 95));
+        }
+    }
 
     #[test]
     fn device_categories() {
@@ -1735,7 +1783,7 @@ mod tests {
     }
 
     #[test]
-    fn equal_horizontal_padding_at_all_scales() {
+    fn compact_rows_keep_equal_horizontal_padding_at_all_scales() {
         for dpi in [96, 120, 144, 168, 192, 240] {
             let items = vec![
                 ("Мышь".into(), "9%".into(), Accent::Battery(9)),
@@ -1745,7 +1793,10 @@ mod tests {
                 ("22.12.2026".into(), "18:01".into(), Accent::Clock),
             ];
             unsafe {
-                let (labels, _) = layout(items, px(1200, dpi), px(48, dpi), dpi);
+                let (_, exact_width) =
+                    measure_row(&items, px(48, dpi), dpi, side_padding(dpi), Style::default(), false);
+                let (labels, width) = layout(items, exact_width, px(48, dpi), dpi);
+                assert_eq!(width, exact_width);
                 assert_eq!(labels.len(), 5);
                 let dc = CreateCompatibleDC(None);
                 let regular = make_font(px(13, dpi), 400);
