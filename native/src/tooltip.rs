@@ -213,7 +213,10 @@ fn describe(pill: &Pill, request: bool) -> String {
         Accent::Cpu(_) | Accent::Gpu(_) => {
             let i = usize::from(matches!(pill.accent, Accent::Gpu(_)));
             let peak = PEAKS.with(Cell::get)[i];
-            let mut s = format!("{} · {}", pill.full_title, pill.value);
+            let mut s = format!("{} · {}", pill.full_title, pill.value.replace("°C", " °C"));
+            if i == 0 {
+                s.push_str(" · горячая точка");
+            }
             if peak > 0 {
                 s.push_str(&format!("\nМаксимум с запуска: {peak} °C"));
             }

@@ -2,8 +2,8 @@
 [Setup]
 AppId={{02A8BA06-47E0-466C-BCBB-94429686DDCA}
 AppName=ComfyTray Hardware
-AppVersion=3.9.1
-VersionInfoVersion=3.9.1.0
+AppVersion=3.9.2
+VersionInfoVersion=3.9.2.0
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os

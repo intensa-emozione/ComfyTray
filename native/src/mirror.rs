@@ -14,7 +14,7 @@ thread_local! {
     static CPU_POWER: RefCell<Sample> = const { RefCell::new(None) };
     static EXTERNAL_GPU: RefCell<Option<GpuSample>> = const { RefCell::new(None) };
     static RECORDED: std::cell::Cell<Option<(Instant,u8,[u32;2])>> = const { std::cell::Cell::new(None) };
-    static LAST_CPU: std::cell::Cell<Option<(Instant,Option<[u32;2]>)>> = const { std::cell::Cell::new(None) };
+    static LAST_CPU: std::cell::Cell<Option<(Instant,bool)>> = const { std::cell::Cell::new(None) };
 }
 type GpuSample = (i32, gpu::Source, Instant);
 static GPU: Mutex<Option<GpuSample>> = Mutex::new(None);
@@ -203,13 +203,14 @@ fn fresh(sample: Sample) -> Option<i32> {
 // Capture even if every monitor is temporarily in fullscreen mode.
 pub fn record_temperatures() {
     if let Some((temp, at, chip)) = selected_cpu() {
-        let id = chip.map(|c| c.id);
-        let prev = LAST_CPU.with(|s| s.replace(Some((at, id))));
-        if prev.is_some_and(|(_, old)| old != id) {
+        // The hottest CPU group can change each poll. Keep one continuous curve.
+        let shared = chip.is_some();
+        let prev = LAST_CPU.with(|s| s.replace(Some((at, shared))));
+        if prev.is_some_and(|(_, old)| old != shared) {
             history::clear(history::Series::Cpu);
             tooltip::reset_peak(true);
         }
-        if prev != Some((at, id)) {
+        if prev != Some((at, shared)) {
             history::add(history::Series::Cpu, [temp as u64, 0]);
             tooltip::temperature(true, temp);
         }

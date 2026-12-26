@@ -70,6 +70,7 @@ impl Module {
 
 pub struct Sensor {
     cpu: Module,
+    model: u32,
     previous: Option<(u32, Instant)>,
     pci: HANDLE,
     // Keep the DLL loaded until the PawnIO session has closed.
@@ -150,6 +151,7 @@ impl Sensor {
             let pci = CreateMutexW(None, false, w!("Global\\Access_PCI")).map_err(|_| 6)?;
             Ok(Self {
                 cpu,
+                model: ((family >> 12) & 0xf0) | ((family >> 4) & 15),
                 previous: None,
                 pci,
                 _library: dll,
@@ -167,9 +169,11 @@ impl Sensor {
     }
     pub fn sample(&mut self) -> Option<(i32, Option<i32>)> {
         let temperature = with_pci(self.pci, || {
-            let mut raw = [0];
-            self.cpu.query(s!("ioctl_read_smn"), &[0x59800], &mut raw)?;
-            decode(raw[0] as u32)
+            hottest(self.model, |address| {
+                let mut raw = [0];
+                self.cpu.query(s!("ioctl_read_smn"), &[address], &mut raw)?;
+                Some(raw[0] as u32)
+            })
         })?;
         Some((temperature, self.power()))
     }
@@ -196,6 +200,40 @@ fn power_rejects_stale_samples_and_counter_resets() {
     assert_eq!(package_deciwatts(units, 100, 0, 2.0), None);
 }
 
+// Family 19h CCD offsets and validity bit as in Linux hwmon/k10temp.
+fn hottest(model: u32, mut read: impl FnMut(u64) -> Option<u32>) -> Option<i32> {
+    let package = read(0x59800).and_then(decode);
+    let (offset, count) = match model {
+        0..=1 | 8 | 0x21 | 0x50..=0x5f => (0x154, 8),
+        0x40..=0x4f => (0x300, 8),
+        0x60..=0x7f => (0x308, 8),
+        0x10..=0x1f | 0xa0..=0xaf => (0x300, 12),
+        _ => return package,
+    };
+    (0..count)
+        .filter_map(|i| read(0x59800 + offset + i * 4))
+        .filter(|raw| raw & 0x800 != 0)
+        .map(|raw| (((raw & 0x7ff) + 4) / 8) as i32 - 49)
+        .filter(|v| (1..=125).contains(v))
+        .chain(package)
+        .max()
+}
+
+#[test]
+fn current_max_ignores_invalid_and_unavailable_ccds() {
+    let poll = |ccd| hottest(0x61, |addr| match addr {
+        0x59800 => Some(64 * 8 << 21),
+        0x59b08 => Some(0x800 | ((49 + ccd) * 8u32)),
+        0x59b0c => Some(140 * 8), // missing valid bit
+        0x59b10 => Some(u32::MAX),
+        _ => None,
+    });
+    assert_eq!(poll(82u32), Some(82));
+    assert_eq!(poll(50u32), Some(64));
+    assert_eq!(hottest(0x21, |a| (a == 0x59954).then_some(0x800 | 1000)), Some(76));
+    assert_eq!(hottest(0xff, |_| None), None);
+}
+
 fn decode(raw: u32) -> Option<i32> {
     let offset = if raw & 0x80000 != 0 || raw & 0x30000 == 0x30000 {
         49
@@ -203,7 +241,7 @@ fn decode(raw: u32) -> Option<i32> {
         0
     };
     let degrees = (((raw >> 21) + 4) / 8) as i32 - offset;
-    (1..125).contains(&degrees).then_some(degrees)
+    (1..=125).contains(&degrees).then_some(degrees)
 }
 
 #[test]

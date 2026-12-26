@@ -28,14 +28,17 @@ internal static class Hardware
         return panel;
     }
 
+    static readonly string[] Exclusions = {
+        "Distance", "TjMax", "Tj Max", "Limit", "Margin", "Offset", "Critical", "Threshold"
+    };
+
     static int Rank(string name, bool cpu)
     {
         if (!cpu) return name == "GPU Core" ? 2 : name == "GPU Hot Spot" ? 1 : 0;
-        if (name == "CPU Package" || name == "Core (Tctl/Tdie)" || name == "Core (Tdie)") return 4;
-        if (name == "Core (Tctl)" || name == "Core Max") return 3;
-        if (name.Contains("Distance") || name.Contains("TjMax")) return 0;
-        if (name.StartsWith("CPU Core") || name.StartsWith("Core #") || name == "CPU Cores") return 2;
-        return name.StartsWith("CCD") || name == "Core Average" || name == "CPU" ? 1 : 0;
+        // A thermal margin is a distance to a limit, not a temperature.
+        foreach (string key in Exclusions)
+            if (name.IndexOf(key, StringComparison.OrdinalIgnoreCase) >= 0) return 0;
+        return 1;
     }
 
     static int PackageDeciwatts(IHardware device)
@@ -86,8 +89,9 @@ internal static class Hardware
             if (sensor.SensorType != SensorType.Temperature || !sensor.Value.HasValue) continue;
             int rank = Rank(sensor.Name, cpu);
             if (rank == 0 || rank < best) continue;
-            double value = Math.Round(sensor.Value.Value, MidpointRounding.AwayFromZero);
+            double value = sensor.Value.Value;
             if (!(value >= 1 && value <= 125)) continue;
+            value = Math.Round(value, MidpointRounding.AwayFromZero);
             temperature = rank > best ? (int)value : Math.Max(temperature, (int)value);
             best = rank;
         }

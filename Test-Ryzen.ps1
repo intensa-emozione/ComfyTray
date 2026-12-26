@@ -16,12 +16,14 @@ if ($ReadSensors) {
         $cpu.Update()
         $power=$cpu.Sensors | Where-Object {$_.SensorType -eq 'Power' -and $_.Name -eq 'Package'} | Select-Object -First 1
         if (!$power) {throw 'Package Power missing'}
-        $sensor=$cpu.Sensors | Where-Object {$_.SensorType -eq 'Temperature' -and $_.Name -eq 'Core (Tctl/Tdie)'} | Select-Object -First 1
-        if (!$sensor) {throw 'Tctl/Tdie missing'}
         $timer=[Diagnostics.Stopwatch]::StartNew()
         $rows=while ($timer.ElapsedMilliseconds -lt 13500) {
             Start-Sleep -Milliseconds 250
             $cpu.Update()
+            $sensor=$cpu.Sensors | Where-Object {
+                $_.SensorType -eq 'Temperature' -and $_.Value -ge 1 -and $_.Value -le 125 -and
+                $_.Name -notmatch 'Distance|Tj ?Max|Limit|Margin|Offset|Critical|Threshold'
+            } | Sort-Object Value -Descending | Select-Object -First 1
             if ($sensor.Value -gt 0 -and $sensor.Value -le 125 -and $power.Value -gt 0 -and $power.Value -le 1000) {
                 [pscustomobject]@{
                     Time=[DateTime]::UtcNow.Ticks
@@ -39,7 +41,7 @@ if ($Elevated) {
     $root=Get-Item "$env:ProgramFiles\ComfyTray"
     if (($root.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
         (Get-Acl $root.FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544') {throw 'Unexpected directory'}
-    if ((Get-FileHash $manifest).Hash -ne '2D903AEC108BE547E7D245AF561EAF0776F17D1A2B4262A59720CEB83CA77A23') {throw 'Unexpected dependency manifest'}
+    if ((Get-FileHash $manifest).Hash -ne '6559EB352CFBB211A6A65BCD74177C3225074929625D98F335F4A9A1F27C9C21') {throw 'Unexpected dependency manifest'}
     New-Item -ItemType Directory -Path $dir | Out-Null
     try {
         foreach($line in Get-Content $manifest) {
@@ -120,7 +122,7 @@ $pairs=foreach ($sample in $samples) {
     if ([Math]::Abs($match.Time-[long]$sample.Time) -gt 2000000) {continue}
     $ref=[double]::Parse($sample.Degrees,[Globalization.CultureInfo]::InvariantCulture)
     $watts=[double]::Parse($sample.Watts,[Globalization.CultureInfo]::InvariantCulture)
-    [pscustomobject]@{Panel=$match.Degrees;TctlTdie=$ref;Delta=[Math]::Abs($match.Degrees-$ref);GHz=$match.GHz;PanelW=$match.Watts;LhmW=$watts}
+    [pscustomobject]@{Panel=$match.Degrees;LhmMax=$ref;Delta=[Math]::Abs($match.Degrees-$ref);GHz=$match.GHz;PanelW=$match.Watts;LhmW=$watts}
 }
 if (!$pairs) {throw 'No matching times'}
 if ($pairs.Count -lt 12 -or !($pairs | Where-Object GHz)) {throw 'Insufficient CPU tooltip data'}
@@ -128,7 +130,7 @@ if ($pairs | Where-Object {$_.PanelW -le 0 -or $_.PanelW -gt 1000}) {throw 'Inva
 "Hardware probe: $($samples[0].HardwareProbeW) W"
 "Tooltip W: $(($pairs.PanelW | Sort-Object -Unique) -join ' ')"
 $pairs | Select-Object -First 6 | Format-Table
-foreach($name in 'Panel','TctlTdie','Delta','PanelW','LhmW') {
+foreach($name in 'Panel','LhmMax','Delta','PanelW','LhmW') {
     $m=$pairs | Measure-Object -Property $name -Minimum -Maximum -Average
     "$name N=$($m.Count), min=$($m.Minimum), max=$($m.Maximum), mean=$([math]::Round($m.Average,2))"
 }

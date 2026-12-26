@@ -57,6 +57,16 @@ fn field(bytes: &[u8]) -> &[u8] {
     bytes.split(|&v| v == 0).next().unwrap_or_default()
 }
 
+fn cpu_temperature(label: &[u8]) -> bool {
+    const EXCLUDE: &[&[u8]] = &[
+        b"distance", b"tjmax", b"tj max", b"limit", b"margin", b"offset",
+        b"critical", b"threshold", b"vrm", b"vr ", b"mosfet", b"dimm",
+    ];
+    !label.is_empty() && !EXCLUDE.iter().any(|key| {
+        label.windows(key.len()).any(|part| part.eq_ignore_ascii_case(key))
+    })
+}
+
 fn parse(data: &[u8], now: u64) -> Option<Snapshot> {
     if data.len() < HEADER
         || data.len() > MAX_BYTES
@@ -112,9 +122,8 @@ fn parse(data: &[u8], now: u64) -> Option<Snapshot> {
         match (number(row, 0), *cpu, label) {
             (1, _, _) if unit.ends_with(b"C") && (1.0..=125.0).contains(&v) => {
                 let priority = match (*cpu, label) {
-                    (true, b"CPU Package" | b"CPU (Tctl/Tdie)" | b"CPU (Tdie)")
-                    | (false, b"GPU Temperature" | b"GPU Core Temperature") => 3,
-                    (true, b"CPU Die (average)" | b"Core Max" | b"CPU (Tctl)") => 2,
+                    (true, name) if cpu_temperature(name) => v.round() as i32,
+                    (false, b"GPU Temperature" | b"GPU Core Temperature") => 3,
                     (false, b"GPU Hot Spot Temperature") => 1,
                     _ => continue,
                 };
@@ -306,6 +315,30 @@ mod tests {
             assert_eq!(snapshot.cpu.unwrap().degrees, 62);
             assert_eq!(snapshot.gpu.unwrap().mhz, Some(1350));
             assert!(read_mapping(mapping, mutex).is_none());
+        }
+    }
+
+    #[test]
+    fn current_cpu_max_across_groups_excludes_limits_and_margins() {
+        for version in [1, 2] {
+            let mut b = fixture(version);
+            let start = number(&b, 32) as usize;
+            let rs = number(&b, 36) as usize;
+            let ss = number(&b, 24) as usize;
+            b[56 + 2 * ss..59 + 2 * ss].copy_from_slice(b"CPU");
+            let row = &mut b[start + 3 * rs..][..rs];
+            row[4] = 0;
+            row[12..140].fill(0);
+            row[12..19].copy_from_slice(b"Core #2");
+            assert_eq!(parse(&b, 101).unwrap().cpu.unwrap().degrees, 90);
+            b[start + 3 * rs + 4] = 2;
+            assert_eq!(parse(&b, 101).unwrap().cpu.unwrap().degrees, 90);
+            for name in ["Core Distance to TjMAX", "CPU Thermal Limit", "VRM", "Margin"] {
+                let row = &mut b[start + 3 * rs..][..rs];
+                row[12..140].fill(0);
+                row[12..12 + name.len()].copy_from_slice(name.as_bytes());
+                assert_eq!(parse(&b, 101).unwrap().cpu.unwrap().degrees, 62);
+            }
         }
     }
 
