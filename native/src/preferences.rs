@@ -436,6 +436,7 @@ mod tests {
         let data = vec![1, 255, 3, 0, 0, 13, 255, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
         let name = "multi:Экран\\ABC".encode_utf16().collect();
         let mut icons = data.clone();
+        icons[3] = 7;
         icons[4] = 3;
         let mut backup = Backup {
             cards: 1,

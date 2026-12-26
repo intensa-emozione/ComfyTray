@@ -31,11 +31,13 @@ fn taskbar_cards_fit_hd_through_uhd() {
     ];
     for &(width, height, dpi) in DISPLAYS {
         let bar_height = px(48, dpi);
-        for display in [0, appearance::ICONS] {
-            let style = Style {
+        for style in (0..settings::DESIGNS.len()).flat_map(|design| {
+            (0..=appearance::ICONS).map(move |display| Style {
+                design: design as u8,
                 display,
                 ..Style::default()
-            };
+            })
+        }) {
             for room in [width / 3, width - px(120, dpi)] {
                 let (cards, used) =
                     unsafe { styled_layout(items.clone(), room, bar_height, dpi, style) };

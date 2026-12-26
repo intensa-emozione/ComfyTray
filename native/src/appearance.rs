@@ -48,8 +48,8 @@ impl Style {
     // Both measurement and painting must agree on exactly where groups end.
     pub fn joined(self, a: Accent, b: Accent) -> bool {
         match self.design {
-            1 => false,
-            2 | 3 => true,
+            1 | 6 => false,
+            2 | 3 | 5 => true,
             _ => a.group() == b.group(),
         }
     }
@@ -108,11 +108,14 @@ impl Style {
             } else {
                 match kind {
                     Accent::Battery(_) => {
-                        *title = match title.as_str() {
+                        let base = battery_base(title);
+                        let suffix = &title[base.len()..];
+                        let short = match base {
                             "Наушники" => "Науш.".into(),
                             "Клавиатура" => "Клав.".into(),
-                            _ => title.chars().take(5).collect(),
-                        }
+                            _ => base.chars().take(5).collect::<String>(),
+                        };
+                        *title = short + suffix;
                     }
                     Accent::Clock => *title = title.chars().take(5).collect(),
                     _ => {}
@@ -235,10 +238,11 @@ mod tests {
             let count = || GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
             let before = count();
             for frame in 0..500 {
-                let dpi = [96, 120, 144, 168, 192, 288][frame % 6];
+                let pass = frame / settings::DESIGNS.len();
+                let dpi = [96, 120, 144, 168, 192, 288][pass % 6];
                 let style = Style {
                     display: ICONS,
-                    design: (frame % 4) as u8,
+                    design: (frame % settings::DESIGNS.len()) as u8,
                     ..Style::default()
                 };
                 let items = vec![
@@ -246,7 +250,7 @@ mod tests {
                     ("CPU".into(), "102°C".into(), Accent::Cpu(Some(102))),
                 ];
                 let (cards, _) = styled_layout(items, 800, px(48, dpi), dpi, style);
-                let bg = if frame % 2 == 0 {
+                let bg = if (pass / 6) % 2 == 0 {
                     rgb(32, 35, 38)
                 } else {
                     rgb(240, 240, 240)
@@ -336,6 +340,17 @@ mod tests {
     }
 
     #[test]
+    fn compact_labels_distinguish_identical_devices() {
+        let mut items = vec![
+            ("Клавиатура №1".into(), "51%".into(), Accent::Battery(51)),
+            ("Клавиатура №2".into(), "51%".into(), Accent::Battery(51)),
+        ];
+        Style { display: 1, ..Style::default() }.compact(&mut items);
+        assert_eq!(items[0].0, "Клав. №1");
+        assert_eq!(items[1].0, "Клав. №2");
+    }
+
+    #[test]
     fn icons_yield_to_values_before_cards_are_removed() {
         let items: Vec<Item> = ["Наушники", "Мышь", "Клавиатура"]
             .into_iter()
@@ -375,7 +390,7 @@ mod tests {
             return;
         };
         let dpi = 144;
-        let (w, h) = (px(1060, dpi), px(508, dpi));
+        let (w, h) = (px(1060, dpi), px(800, dpi));
         let mut info = BITMAPINFO::default();
         info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
         info.bmiHeader.biWidth = w;
@@ -410,14 +425,17 @@ mod tests {
                 ("Отдельные карточки   ·   Холодная палитра", 0),
                 ("Минимализм   ·   Тёплая палитра   ·   Короткие подписи", 1),
                 ("Единая плашка   ·   Монохром   ·   Только значения", 2),
-                ("Группы   ·   Стандартная палитра   ·   Значки", ICONS),
+                ("Контур   ·   Стандартная палитра   ·   Значки", ICONS),
+                ("Линии   ·   Холодная палитра   ·   Короткие подписи", 1),
+                ("Капсулы   ·   Тёплая палитра   ·   Значки", ICONS),
+                ("Метки   ·   Стандартная палитра   ·   Значки", ICONS),
             ]
             .into_iter()
             .enumerate()
             {
                 let style = Style {
-                    design: (i % 4) as u8,
-                    palette: (i % 4) as u8,
+                    design: i as u8,
+                    palette: [0, 1, 2, 3, 0, 1, 2, 0][i],
                     display,
                     ..Style::default()
                 };
@@ -478,7 +496,7 @@ mod tests {
             ("CPU".into(), "65°C".into(), Accent::Cpu(Some(65))),
         ];
         for dpi in [96, 120, 144, 168, 192, 240] {
-            for design in 0..4 {
+            for design in 0..settings::DESIGNS.len() as u8 {
                 for display in 0..=ICONS {
                     for font in [11, 16] {
                         let style = Style {

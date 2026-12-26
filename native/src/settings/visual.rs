@@ -304,36 +304,43 @@ impl Canvas {
     }
 
     unsafe fn looks(&mut self, s: Style) {
-        self.fill(self.area(20, 113, 420, 62), self.surface, self.surface, 10);
-        self.preview(self.area(28, 121, 404, 46), s, false, false);
-        self.caption(186, "Оформление");
-        for (i, title) in ["Группы", "Карточки", "Без плашек", "Единая"]
-            .iter()
-            .enumerate()
-        {
-            let x = 20 + 107 * i as i32;
+        self.fill(self.area(20, 108, 420, 54), self.surface, self.surface, 10);
+        self.preview(self.area(28, 112, 404, 46), s, false, false);
+        self.caption(165, "Оформление");
+        for (i, title) in DESIGNS.iter().enumerate() {
+            let x = 20 + 107 * (i % 4) as i32;
+            let y = 191 + 52 * (i / 4) as i32;
             let ink = self.button(
-                self.area(x, 213, 99, 62),
+                self.area(x, y, 99, 46),
                 200 + i as i32,
                 "",
                 s.design == i as u8,
             );
-            self.text(self.area(x, 246, 99, 23), title, 0, ink, true);
+            self.text(self.area(x, y + 21, 99, 22), title, 0, ink, true);
             let shade = mix_color(self.surface, ink, 24);
             let spans: &[(i32, i32)] = match i {
-                0 => &[(11, 47), (62, 25)],
-                1 => &[(11, 23), (38, 23), (65, 23)],
-                2 => &[],
+                0 | 4 | 7 => &[(11, 47), (62, 25)],
+                1 | 6 => &[(11, 23), (38, 23), (65, 23)],
+                2 | 5 => &[],
                 _ => &[(10, 79)],
             };
             for &(a, b) in spans {
-                self.fill(self.area(x + a, 224, b, 17), shade, shade, 5);
+                let face = if i == 4 { self.surface } else { shade };
+                let edge = if i == 4 { ink } else { shade };
+                let radius = if matches!(i, 3 | 6) { 7 } else { 3 };
+                self.fill(self.area(x + a, y + 7, b, 14), face, edge, radius);
             }
             for j in 0..3 {
-                self.fill(self.area(x + 16 + 27 * j, 231, 13, 3), ink, ink, 1);
+                let left = x + 16 + 27 * j;
+                self.fill(self.area(left, y + 12, 13, 3), ink, ink, 1);
+                if i == 5 {
+                    self.fill(self.area(left, y + 18, 13, 2), ink, ink, 0);
+                } else if i == 7 {
+                    self.fill(self.area(left - 4, y + 10, 2, 8), ink, ink, 0);
+                }
             }
         }
-        self.caption(286, "Подписи");
+        self.caption(294, "Подписи");
         for (i, (x, w, name)) in [
             (20, 93, "Обычные"),
             (119, 96, "Короткие"),
@@ -344,7 +351,7 @@ impl Canvas {
         .enumerate()
         {
             self.button(
-                self.area(*x, 313, *w, 35),
+                self.area(*x, 319, *w, 33),
                 210 + i as i32,
                 name,
                 s.display == i as u8,

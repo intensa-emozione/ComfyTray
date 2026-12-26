@@ -618,7 +618,7 @@ unsafe fn styled_layout(
     let full_titles: Vec<_> = items.iter().map(|i| (i.2, i.0.clone())).collect();
     style.compact(&mut items);
     let mut row_style = style;
-    for level in 0..=7 {
+    for level in 0..=8 {
         match level {
             2 if style.display == 0 => Style {
                 display: 1,
@@ -645,12 +645,25 @@ unsafe fn styled_layout(
             5 => {
                 for (title, _, accent) in &mut items {
                     if matches!(accent, Accent::Battery(_)) {
-                        *title = title.chars().take(1).collect();
+                        let suffix = &title[battery_base(title).len()..];
+                        *title = title.chars().take(1).collect::<String>() + suffix;
                     }
                 }
             }
-            6 => items.retain(|v| v.2.group() != Group::Power),
-            7 => items.retain(|v| v.2.group() == Group::Clock),
+            6 if row_style.display == 2 => continue,
+            // Try bare values before dropping batteries. Keep the compact
+            // labels so the remaining sensors can get their names back.
+            6 => row_style.display = 2,
+            7 => {
+                items.retain(|v| v.2.group() != Group::Power);
+                if style.display < 2 {
+                    row_style.display = style.display;
+                }
+            }
+            8 => {
+                items.retain(|v| v.2.group() == Group::Clock);
+                row_style.display = 2;
+            }
             _ => {}
         }
         if items.is_empty() {
@@ -707,7 +720,7 @@ unsafe fn measure_row(
             SelectObject(meter, fonts.title);
             (glyph, size.cx)
         });
-        let title = if icon.is_some() && *accent != Accent::Clock {
+        let title = if style.display == 2 || (icon.is_some() && *accent != Accent::Clock) {
             ""
         } else {
             title
@@ -945,7 +958,7 @@ unsafe fn draw_group(
     wave: Option<u64>,
 ) {
     let foreground = text_color(background);
-    if style.design != 2 {
+    if !matches!(style.design, 2 | 5) {
         let mut bounds = pills[0].bounds;
         bounds.left -= pills[0].pad;
         bounds.right = pills.last().unwrap().bounds.right + pills[0].pad;
@@ -954,14 +967,17 @@ unsafe fn draw_group(
             match style.design {
                 1 => mix_color(background, tint, 12),
                 3 => mix_color(background, foreground, 9),
+                4 => background,
+                6 => mix_color(background, tint, 17),
+                7 => mix_color(background, foreground, 5),
                 _ => mix_color(background, foreground, 7),
             },
             background,
         );
-        let outline = if style.design == 1 {
-            style.blend(mix_color(background, tint, 32), background)
-        } else {
-            surface
+        let outline = match style.design {
+            1 => style.blend(mix_color(background, tint, 32), background),
+            4 => style.blend(mix_color(background, foreground, 32), background),
+            _ => surface,
         };
         let border = CreatePen(PS_SOLID, 1, outline);
         let brush = CreateSolidBrush(surface);
@@ -970,7 +986,9 @@ unsafe fn draw_group(
         let radius = px(
             match style.design {
                 1 => 16,
-                3 => 30,
+                3 | 6 => 30,
+                4 => 18,
+                7 => 8,
                 _ => 12,
             },
             dpi,
@@ -991,7 +1009,10 @@ unsafe fn draw_group(
         let _ = DeleteObject(brush);
         let _ = DeleteObject(border);
     }
-    if pills.len() > 1 && (style.design >= 2 || pills[0].accent.group() == Group::Status) {
+    if pills.len() > 1
+        && (matches!(style.design, 2..=4)
+            || (style.design == 0 && pills[0].accent.group() == Group::Status))
+    {
         let line = CreateSolidBrush(style.blend(mix_color(background, foreground, 20), background));
         for pair in pills.windows(2) {
             if style.design == 2 && pair[0].accent.group() == pair[1].accent.group() {
@@ -1011,6 +1032,26 @@ unsafe fn draw_group(
         let warn = wave.filter(|_| alerts::active(pill.accent));
         if let Some(t) = warn {
             alerts::paint(dc, pill, background, dpi, t);
+        } else if matches!(style.design, 5 | 7) {
+            let b = pill.bounds;
+            let accent = style.accent(pill.accent);
+            let ink = if foreground == rgb(32, 38, 50) {
+                mix_color(accent, foreground, 35)
+            } else {
+                accent
+            };
+            let brush = CreateSolidBrush(style.blend(ink, background));
+            let stroke = px(2, dpi).max(1);
+            let mark = if style.design == 5 {
+                let y = b.bottom - px(3, dpi);
+                rect(b.left + pill.pad, y, b.right - pill.pad, y + stroke)
+            } else {
+                let mid = (b.top + b.bottom) / 2;
+                let half = px(7, dpi).min((b.bottom - b.top) / 3);
+                rect(b.left, mid - half, b.left + stroke, mid + half)
+            };
+            FillRect(dc, &mark, brush);
+            let _ = DeleteObject(brush);
         }
         draw_pill(dc, pill, background, dpi, style, fonts, warn.is_some());
     }
@@ -1204,7 +1245,7 @@ unsafe fn draw_pill(
     );
     let value_bounds = rect(split, content_top, split + value_width, content_bottom);
     let accent = style.accent(pill.accent);
-    let color = if warning || accent == rgb(245, 247, 251) {
+    let color = if warning || style.design == 7 || accent == rgb(245, 247, 251) {
         foreground
     } else if foreground == rgb(32, 38, 50) {
         mix_color(accent, rgb(0, 0, 0), 45)
@@ -1807,6 +1848,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn narrow_taskbar_preserves_values_when_short_titles_do_not_fit() {
+        let items: Vec<_> = ["Мышь №1", "Мышь №2", "Клавиатура"]
+            .into_iter()
+            .map(|t| (t.into(), "55%".into(), Accent::Battery(55)))
+            .collect();
+        let style = Style { display: 2, ..Style::default() };
+        let (_, width) = unsafe { styled_layout(items.clone(), 500, 48, 96, style) };
+        let (cards, _) = unsafe { layout(items.clone(), width, 48, 96) };
+        assert_eq!(cards.len(), items.len());
+        for (card, original) in cards.iter().zip(items) {
+            assert_eq!(card.full_title, original.0);
+        }
+    }
+
+    #[test]
+    fn crowded_clock_can_fall_back_to_time_without_the_date() {
+        let items = vec![("26.12.2026".into(), "18:25".into(), Accent::Clock)];
+        let (cards, _) = unsafe { layout(items, 55, 48, 96) };
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].title.is_empty());
+        assert_eq!(cards[0].full_title, "26.12.2026");
     }
 
     #[test]

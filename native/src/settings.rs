@@ -31,6 +31,9 @@ pub fn tips_enabled() -> bool {
 }
 
 const PROFILES: PCWSTR = w!("Software\\ComfyTray\\Profiles");
+pub const DESIGNS: [&str; 8] = [
+    "Группы", "Карточки", "Без плашек", "Единая", "Контур", "Линии", "Капсулы", "Метки",
+];
 const ORDER: [u8; 10] = [7, 8, 9, 0, 1, 2, 3, 4, 5, 6];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -91,7 +94,7 @@ impl Profile {
     fn decode(b: &[u8]) -> Option<Self> {
         if b.len() != 18
             || b[0] != 1
-            || b[3] > 3
+            || b[3] as usize >= DESIGNS.len()
             || b[4] > 3
             || !(11..=16).contains(&b[5])
             || b[6] < 128
@@ -128,7 +131,9 @@ impl Profile {
                     _ => self.order[..=i].rotate_right(1),
                 }
             }
-            200..=203 => self.style.design = (cmd - 200) as u8,
+            200..=209 if ((cmd - 200) as usize) < DESIGNS.len() => {
+                self.style.design = (cmd - 200) as u8;
+            }
             210..=213 => self.style.display = (cmd - 210) as u8,
             221..=226 => self.style.font = cmd - 210,
             428..=555 => self.style.opacity = (cmd - 300) as u8,
@@ -438,8 +443,7 @@ unsafe fn copy_from(owner: HWND, screen: &Screen, available: u32) -> Option<Prof
             .filter(|c| !c.is_control() && *c != '&')
             .take(32)
             .collect();
-        let design =
-            ["Классика", "Карточки", "Без плашек", "Единая плашка"][profile.style.design as usize];
+        let design = DESIGNS[profile.style.design as usize];
         let label = wide(&format!("{}. {model} · {mode} · {design}", i + 1));
         let flags = if profile.cards & available != 0 {
             MF_STRING
@@ -500,6 +504,16 @@ fn profile_changes_round_trip() {
 }
 
 #[test]
+fn every_design_survives_profile_reload() {
+    let mut profile = Profile::inherited(DEFAULT, true, false);
+    for design in 0..DESIGNS.len() {
+        profile.apply(200 + design as i32);
+        assert_eq!(profile.style.design, design as u8);
+        assert_eq!(Profile::decode(&profile.encode()), Some(profile));
+    }
+}
+
+#[test]
 fn icon_display_round_trips() {
     let mut p = Profile::inherited(DEFAULT, false, true);
     p.apply(213);
@@ -518,7 +532,7 @@ fn reject_corrupt_profiles() {
     for (i, value) in [
         (0, 2),
         (2, 4),
-        (3, 4),
+        (3, DESIGNS.len() as u8),
         (4, 4),
         (5, 10),
         (5, 17),
