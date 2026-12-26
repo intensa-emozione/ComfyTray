@@ -12,7 +12,6 @@ const TAB: i32 = 700;
 const COPY: i32 = 710;
 const DONE: i32 = 711;
 const CLOSE: i32 = 712;
-const MONITOR: i32 = 713;
 const PREVIEW_TIMER: usize = 1;
 fn warning_area(dpi: i32) -> RECT {
     rect(px(246, dpi), px(164, dpi), px(372, dpi), px(206, dpi))
@@ -565,7 +564,6 @@ impl Canvas {
         }
         self.fill(self.area(20, 510, 420, 1), self.surface, self.surface, 0);
         self.button(self.area(20, 522, 176, 35), 11, "Сбросить профиль", false);
-        self.button(self.area(202, 522, 122, 35), MONITOR, "Мониторинг", false);
         self.button(self.area(330, 522, 110, 35), DONE, "Готово", true);
     }
 }
@@ -701,17 +699,6 @@ unsafe fn preview_timer(hwnd: HWND) {
 }
 
 unsafe fn apply(hwnd: HWND, id: i32) {
-    if id == MONITOR {
-        let opened = std::env::current_exe().and_then(|exe| {
-            std::process::Command::new(exe.with_file_name("Monitor").join("ComfyTrayMonitor.exe")).spawn()
-        });
-        if opened.is_err() {
-            MessageBoxW(hwnd, w!("Для мониторинга установите ComfyTray 3.9 или распакуйте весь переносной архив."), TITLE, MB_OK);
-        } else {
-            let _ = DestroyWindow(hwnd);
-        }
-        return;
-    }
     if id == 0 || BUSY.with(Cell::get) {
         return;
     }
@@ -869,7 +856,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let _ = InvalidateRect(hwnd, None, false);
             apply(hwnd, id);
         }
-        WM_CAPTURECHANGED => edit(|d| d.down = 0),
+        WM_CAPTURECHANGED => {
+            if edit(|d| std::mem::take(&mut d.down)) != 0 {
+                edit(|d| d.hot = 0);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
         WM_KEYDOWN => {
             let key = VIRTUAL_KEY(wp.0 as u16);
             match key {

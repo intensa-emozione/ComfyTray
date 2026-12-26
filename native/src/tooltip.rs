@@ -170,14 +170,31 @@ fn battery_text(title: &str, percent: u8) -> String {
     if percent <= alerts::low() {
         text.push_str(" · Низкий заряд");
     }
-    if name != title && name != "Wireless keyboard" {
-        text.push_str(&format!("\n{}", name.replace(['\r', '\n', '\t'], " ")));
+    let display = device_display_name(&name);
+    if display != title && display != "Wireless keyboard" {
+        text.push_str(&format!("\n{}", display.replace(['\r', '\n', '\t'], " ")));
     }
     match battery::last_seen(&name, percent) {
         Some(info) => text.push_str(&format!("\n{info}")),
         None => text.push_str("\nПоследнее сохранённое значение"),
     }
     text
+}
+
+fn device_display_name(name: &str) -> &str {
+    [" (mouse)", " (keyboard)", " (headset)"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(name)
+}
+
+#[test]
+fn hide_only_trailing_device_categories() {
+    assert_eq!(device_display_name("Razer Viper (mouse)"), "Razer Viper");
+    assert_eq!(device_display_name("MX Keys (keyboard)"), "MX Keys");
+    assert_eq!(device_display_name("Cloud (2023) (headset)"), "Cloud (2023)");
+    assert_eq!(device_display_name("Cloud (2023)"), "Cloud (2023)");
 }
 
 fn append_cpu_power(text: &mut String, power: i32) {

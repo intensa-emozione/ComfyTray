@@ -2,8 +2,8 @@
 [Setup]
 AppId={{02A8BA06-47E0-466C-BCBB-94429686DDCA}
 AppName=ComfyTray Hardware
-AppVersion=3.9.0
-VersionInfoVersion=3.9.0.0
+AppVersion=3.9.1
+VersionInfoVersion=3.9.1.0
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
@@ -26,7 +26,7 @@ Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Files]
 Source: "..\hardware\dist\ComfyTrayHardware.exe"; DestDir: "{#Dir}"; Flags: ignoreversion
-Source: "..\hardware\dist\*"; Excludes: "ComfyTrayHardware.exe,ComfyTrayMonitor.exe"; DestDir: "{#Dir}"; Flags: ignoreversion recursesubdirs
+Source: "..\hardware\dist\*"; Excludes: "ComfyTrayHardware.exe"; DestDir: "{#Dir}"; Flags: ignoreversion recursesubdirs
 Source: "Task.ps1"; DestDir: "{#Dir}"; Flags: ignoreversion
 
 [Code]

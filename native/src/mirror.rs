@@ -125,7 +125,6 @@ pub unsafe fn watch(hwnd: HWND) {
     };
     thread::spawn(move || {
         poll::run(poll::TEMPERATURE, || {
-            settings::refresh_limits();
             let reading = gpu::temperature().map(|(temp, source)| (temp, source, Instant::now()));
             if let Ok(mut gpu) = GPU.lock() {
                 *gpu = reading;

@@ -1,4 +1,4 @@
-﻿#define Version "3.9.0"
+﻿#define Version "3.9.1"
 #define StartupName "ComfyTray (Setup)"
 #ifndef InputDir
   #define InputDir ".."
@@ -32,18 +32,32 @@ Name: "hardware"; Description: "Температуры CPU и GPU через Paw
 
 [Files]
 Source: "{#InputDir}\ComfyTray.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#InputDir}\hardware\dist\*"; Excludes: "ComfyTrayHardware.exe"; DestDir: "{app}\Monitor"; Flags: ignoreversion
 Source: "..\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#InputDir}\hardware\HardwareSetup.exe"; Flags: dontcopy
 Source: "Verify-PawnIO.ps1"; Flags: dontcopy
 
 [Icons]
-Name: "{userprograms}\ComfyTray\Мониторинг"; Filename: "{app}\Monitor\ComfyTrayMonitor.exe"
 Name: "{userprograms}\ComfyTray\ComfyTray"; Filename: "{app}\ComfyTray.exe"; Parameters: "--start"
 Name: "{userprograms}\ComfyTray\Настройки"; Filename: "{app}\ComfyTray.exe"; Parameters: "--settings"
 Name: "{userstartup}\{#StartupName}"; Filename: "{app}\ComfyTray.exe"; Parameters: "--start"; WorkingDir: "{app}"; Tasks: autostart; Check: not HasPortableStartupShortcut
 
 [InstallDelete]
+Type: files; Name: "{userprograms}\ComfyTray\Мониторинг.lnk"
+Type: files; Name: "{app}\Monitor\BlackSharp.Core.dll"
+Type: files; Name: "{app}\Monitor\ComfyTrayMonitor.exe"
+Type: files; Name: "{app}\Monitor\DiskInfoToolkit.dll"
+Type: files; Name: "{app}\Monitor\HidSharp-LICENSE.txt"
+Type: files; Name: "{app}\Monitor\HidSharp.dll"
+Type: files; Name: "{app}\Monitor\LibreHardwareMonitorLib.dll"
+Type: files; Name: "{app}\Monitor\LICENSE"
+Type: files; Name: "{app}\Monitor\RAMSPDToolkit-NDD.dll"
+Type: files; Name: "{app}\Monitor\Sources.txt"
+Type: files; Name: "{app}\Monitor\System.Buffers.dll"
+Type: files; Name: "{app}\Monitor\System.Memory.dll"
+Type: files; Name: "{app}\Monitor\System.Numerics.Vectors.dll"
+Type: files; Name: "{app}\Monitor\System.Runtime.CompilerServices.Unsafe.dll"
+Type: files; Name: "{app}\Monitor\THIRD-PARTY-NOTICES.txt"
+Type: dirifempty; Name: "{app}\Monitor"
 Type: files; Name: "{userstartup}\{#StartupName}.lnk"; Tasks: not autostart
 
 [Run]

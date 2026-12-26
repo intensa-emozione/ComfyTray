@@ -255,29 +255,6 @@ fn item_bit(item: &Item) -> u32 {
     bit(item.2)
 }
 
-static CPU_LIMIT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(90);
-static GPU_LIMIT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(90);
-
-pub fn refresh_limits() {
-    for (name, limit) in [(w!("CPU °C"), &CPU_LIMIT), (w!("GPU °C"), &GPU_LIMIT)] {
-        let mut value = 0i32;
-        let mut size = 4;
-        let status = unsafe {
-            RegGetValueW(HKEY_CURRENT_USER, w!("Software\\ComfyTray\\Monitor"), name,
-                RRF_RT_REG_DWORD, None, Some(std::ptr::addr_of_mut!(value).cast()), Some(&mut size))
-        };
-        if status != ERROR_SUCCESS || !(1..=125).contains(&value) {
-            value = 90;
-        }
-        limit.store(value, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-pub fn limit(cpu: bool) -> i32 {
-    let limit = if cpu { &CPU_LIMIT } else { &GPU_LIMIT };
-    limit.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 fn load() -> u32 {
     let mut flags = 0u32;
     let mut len = 4;
