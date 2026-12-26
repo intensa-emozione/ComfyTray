@@ -194,7 +194,10 @@ fn device_display_name(name: &str) -> &str {
 fn hide_only_trailing_device_categories() {
     assert_eq!(device_display_name("Razer Viper (mouse)"), "Razer Viper");
     assert_eq!(device_display_name("MX Keys (keyboard)"), "MX Keys");
-    assert_eq!(device_display_name("Cloud (2023) (headset)"), "Cloud (2023)");
+    assert_eq!(
+        device_display_name("Cloud (2023) (headset)"),
+        "Cloud (2023)"
+    );
     assert_eq!(device_display_name("Cloud (2023)"), "Cloud (2023)");
 }
 
@@ -276,9 +279,20 @@ fn describe(pill: &Pill, request: bool) -> String {
 unsafe fn target() -> Option<Target> {
     let mut pt = POINT::default();
     GetCursorPos(&mut pt).ok()?;
+    if !settings::tips_enabled() {
+        return None;
+    }
+    target_at(pt, None)
+}
+
+pub(super) unsafe fn battery_at(pt: POINT, bar: HWND) -> bool {
+    target_at(pt, Some(bar)).is_some_and(|t| matches!(t.pill.accent, Accent::Battery(_)))
+}
+
+unsafe fn target_at(pt: POINT, clicked: Option<HWND>) -> Option<Target> {
     let panels = PANELS.with(|p| p.try_borrow().ok().map(|p| p.clone()))?;
     for (bar, _, panel) in panels {
-        if bar.is_invalid() {
+        if bar.is_invalid() || clicked.is_some_and(|b| b != bar) {
             continue;
         }
         let Some(area) = bounds(panel) else {
@@ -287,9 +301,11 @@ unsafe fn target() -> Option<Target> {
         if pt.x < area.left || pt.x >= area.right || pt.y < area.top || pt.y >= area.bottom {
             continue;
         }
-        let root = GetAncestor(WindowFromPoint(pt), GA_ROOT);
-        if (root != bar && root != panel) || !settings::tips_enabled() {
-            return None;
+        if clicked.is_none() {
+            let root = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+            if root != bar && root != panel {
+                return None;
+            }
         }
         return Panel(panel).with(|v| {
             let view = v.try_borrow().ok()?;
@@ -609,7 +625,7 @@ unsafe fn paint_tip(hwnd: HWND) {
             let top = px(10, dpi) + i as i32 * px(21, dpi);
             let row = rect(px(14, dpi), top, w - px(14, dpi), top + px(21, dpi));
             let mut units: Vec<_> = line.encode_utf16().collect();
-            smooth_text(mem, &mut units, row, DT_LEFT, false);
+            draw_native_run(mem, &mut units, row, DT_LEFT, false);
             if i == 0 {
                 SelectObject(mem, body);
             }

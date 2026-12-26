@@ -12,12 +12,15 @@ const TAB: i32 = 700;
 const COPY: i32 = 710;
 const DONE: i32 = 711;
 const CLOSE: i32 = 712;
+const REFRESH: i32 = 713;
 const PREVIEW_TIMER: usize = 1;
 fn warning_area(dpi: i32) -> RECT {
     rect(px(246, dpi), px(164, dpi), px(372, dpi), px(206, dpi))
 }
 
 struct Dialog {
+    hwnd: HWND,
+    battery: bool,
     monitor: HMONITOR,
     screen: Screen,
     dpi: i32,
@@ -35,6 +38,7 @@ struct Dialog {
 
 thread_local! {
     static DIALOG: RefCell<Option<Dialog>> = const { RefCell::new(None) };
+    static POLLING: Cell<bool> = const { Cell::new(false) };
     static BUSY: Cell<bool> = const {Cell::new(false)};
 }
 
@@ -77,7 +81,7 @@ fn placement(work: RECT, pt: POINT, requested: i32) -> (RECT, i32) {
     (rect(x, y, x + w, y + h), dpi)
 }
 
-pub(super) unsafe fn open(owner: HWND, monitor: HMONITOR, pt: POINT) {
+pub(super) unsafe fn open(owner: HWND, monitor: HMONITOR, pt: POINT, battery: bool) {
     let Some(s) = screen(monitor, None) else {
         return;
     };
@@ -97,6 +101,7 @@ pub(super) unsafe fn open(owner: HWND, monitor: HMONITOR, pt: POINT) {
     let class = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         hInstance: module.into(),
+        hIcon: LoadIconW(HINSTANCE(module.0), PCWSTR(1 as _)).unwrap_or_default(),
         hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
         lpfnWndProc: Some(proc),
         lpszClassName: CLASS_NAME,
@@ -129,6 +134,8 @@ pub(super) unsafe fn open(owner: HWND, monitor: HMONITOR, pt: POINT) {
         size_of::<i32>() as u32,
     );
     let state = Dialog {
+        hwnd,
+        battery,
         monitor,
         can_copy: can_copy(&s),
         screen: s,
@@ -571,6 +578,14 @@ impl Canvas {
         }
         self.fill(self.area(20, 510, 420, 1), self.surface, self.surface, 0);
         self.button(self.area(20, 522, 176, 35), 11, "Сбросить профиль", false);
+        if d.battery {
+            let (id, label) = if POLLING.with(Cell::get) {
+                (0, "Обновление…")
+            } else {
+                (REFRESH, "Обновить")
+            };
+            self.button(self.area(204, 522, 118, 35), id, label, false);
+        }
         self.button(self.area(330, 522, 110, 35), DONE, "Готово", true);
     }
 }
@@ -705,8 +720,25 @@ unsafe fn preview_timer(hwnd: HWND) {
     }
 }
 
+pub(crate) unsafe fn battery_polled() {
+    POLLING.with(|p| p.set(false));
+    if let Some(hwnd) = edit(|d| d.battery.then_some(d.hwnd)) {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
 unsafe fn apply(hwnd: HWND, id: i32) {
     if id == 0 || BUSY.with(Cell::get) {
+        return;
+    }
+    if id == REFRESH {
+        if edit(|d| d.battery)
+            && !POLLING.with(Cell::get)
+            && BATTERY_WAKE.get().is_some_and(|tx| tx.send(true).is_ok())
+        {
+            POLLING.with(|p| p.set(true));
+            let _ = InvalidateRect(hwnd, None, false);
+        }
         return;
     }
     if id == CLOSE || id == DONE || id == 12 {

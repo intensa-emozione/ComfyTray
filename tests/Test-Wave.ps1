@@ -3,7 +3,8 @@
 $ErrorActionPreference='Stop'
 $original=Get-Process ComfyTray
 $exe=$original.Path
-if ($exe -ne "$PSScriptRoot\ComfyTray.exe" -and $exe -ne 'C:\Soft\ComfyTray.exe') {throw 'Unexpected application path'}
+$portable = Join-Path (Split-Path -Parent $PSScriptRoot) 'ComfyTray.exe'
+if ($exe -ne $portable -and $exe -ne "$env:LOCALAPPDATA\Programs\ComfyTray\ComfyTray.exe") {throw 'Unexpected application path'}
 $scratch=Join-Path "$env:TEMP\opencode" ("ComfyTray-TestWave-"+[guid]::NewGuid())
 $null=New-Item -ItemType Directory -Path "$scratch\ComfyTray"
 [IO.File]::WriteAllText("$scratch\ComfyTray\battery.txt","Test`t12`n")

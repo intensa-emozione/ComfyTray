@@ -3,7 +3,7 @@ $ErrorActionPreference='Stop'
 $dir=Join-Path $env:ProgramFiles "ComfyTray\Check-$RunId"
 $out=Join-Path $dir 'samples.csv'
 $ps=Join-Path $PSHOME 'powershell.exe'
-$manifest=Join-Path $PSScriptRoot 'hardware\SHA256SUMS'
+$manifest=Join-Path (Split-Path -Parent $PSScriptRoot) 'hardware\SHA256SUMS'
 if ($ReadSensors) {
     if ($PSScriptRoot -ne $dir) {throw 'Unexpected execution directory'}
     [void][Reflection.Assembly]::LoadFrom("$dir\LibreHardwareMonitorLib.dll")
@@ -47,7 +47,7 @@ if ($Elevated) {
         foreach($line in Get-Content $manifest) {
             $hash,$file=$line -split ' ',2
             if($file -notmatch '^[A-Za-z0-9._-]+\.dll$' -and $file -ne 'ComfyTrayHardware.exe') {continue}
-            Copy-Item -LiteralPath "$PSScriptRoot\hardware\dist\$file" -Destination $dir
+            Copy-Item -LiteralPath "$PSScriptRoot\..\hardware\dist\$file" -Destination $dir
             if ((Get-FileHash "$dir\$file").Hash -ne $hash) {throw "Invalid $file"}
         }
         $reference=Start-Process "$dir\ComfyTrayHardware.exe" -ArgumentList '--probe' -WorkingDirectory $dir -RedirectStandardOutput "$dir\probe.txt" -PassThru -Wait

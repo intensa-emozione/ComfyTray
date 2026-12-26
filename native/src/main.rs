@@ -47,7 +47,7 @@ const BATTERY_UPDATED: u32 = WM_APP + 1;
 const DEVICE_TIMER: usize = 103;
 const WAVE_TIMER: usize = 104;
 const FRAME_MS: u32 = 66;
-static BATTERY_WAKE: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>> =
+static BATTERY_WAKE: std::sync::OnceLock<std::sync::mpsc::Sender<bool>> =
     std::sync::OnceLock::new();
 static READINGS: Mutex<Vec<(String, u8)>> = Mutex::new(Vec::new());
 
@@ -70,23 +70,29 @@ fn device(name: &str) -> Device {
         }
     }
     if [
-            "mx master",
-            "mx anywhere",
-            "mx vertical",
-            "mx ergo",
-            "superlight",
-            "deathadder",
-            "basilisk",
-            "trackball",
-        ]
-        .iter()
-        .any(|key| name.contains(key))
+        "mx master",
+        "mx anywhere",
+        "mx vertical",
+        "mx ergo",
+        "superlight",
+        "deathadder",
+        "basilisk",
+        "trackball",
+    ]
+    .iter()
+    .any(|key| name.contains(key))
     {
         return Device::Mouse;
     }
-    if ["mx keys", "mx mechanical", "keychron", "nuphy wh80", "numpad"]
-            .iter()
-            .any(|key| name.contains(key))
+    if [
+        "mx keys",
+        "mx mechanical",
+        "keychron",
+        "nuphy wh80",
+        "numpad",
+    ]
+    .iter()
+    .any(|key| name.contains(key))
     {
         return Device::Keyboard;
     }
@@ -466,11 +472,20 @@ unsafe fn refresh(hwnd: HWND, bar: HWND, primary: bool) {
         hide(hwnd);
         return;
     }
-    let replace_clock = entries.iter().any(|e| e.2 == Accent::Clock);
-    let Some((content_end, tray_start)) = space::edges(bar, panel, dpi, replace_clock) else {
+    let Some((content_end, mut tray_start, clock_left)) = space::edges(bar, panel, dpi) else {
         hide(hwnd);
         return;
     };
+    // Never draw two clocks if a tray control prevents us from covering
+    // Explorer's clock. Use one UIA snapshot for placement and masking.
+    if !primary {
+        if clock_left.map_or(tray_start < panel.right, |x| x >= tray_start) {
+            entries.retain(|e| e.2 != Accent::Clock);
+        }
+        if !entries.iter().any(|e| e.2 == Accent::Clock) {
+            tray_start = tray_start.min(clock_left.unwrap_or(tray_start));
+        }
+    }
     let gap = group_gap(dpi);
     let (top, right, trailing) = if primary {
         let Some(notify) = FindWindowExW(bar, None, w!("TrayNotifyWnd"), None)
@@ -494,10 +509,7 @@ unsafe fn refresh(hwnd: HWND, bar: HWND, primary: bool) {
     // Explorer's clock stays at the right edge even if the user moved our
     // clock to the left or chose a time-only display.
     let clock_mask = if !primary && labels.iter().any(|p| p.accent == Accent::Clock) {
-        space::edges(bar, panel, dpi, false)
-            .map(|(_, edge)| right - edge)
-            .filter(|&n| n > 0)
-            .unwrap_or_else(|| px(80, dpi))
+        clock_left.map_or_else(|| px(112, dpi), |edge| right - edge)
     } else {
         0
     };
@@ -1509,7 +1521,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_TIMER if wp.0 == DEVICE_TIMER => {
                 let _ = KillTimer(hwnd, DEVICE_TIMER);
                 if let Some(tx) = BATTERY_WAKE.get() {
-                    let _ = tx.try_send(());
+                    let _ = tx.send(false);
                 }
             }
             WM_POWERBROADCAST
@@ -1533,7 +1545,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 settings::popup(hwnd, wp.0 != 0);
             }
             WM_TIMER if wp.0 == tooltip::TIMER => tooltip::tick(),
-            BATTERY_UPDATED => update_panels(true),
+            BATTERY_UPDATED => {
+                update_panels(true);
+                if wp.0 != 0 {
+                    settings::battery_polled();
+                }
+            }
             WM_TIMER if wp.0 == fullscreen::TIMER => {
                 update_panels(mirror::language_changed());
                 tooltip::idle_tick();
@@ -1655,6 +1672,7 @@ fn main() {
             let wc = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 hInstance: instance,
+                hIcon: LoadIconW(instance, PCWSTR(1 as _)).unwrap_or_default(),
                 lpfnWndProc: Some(wndproc),
                 lpszClassName: class,
                 ..Default::default()
@@ -1699,8 +1717,9 @@ fn main() {
         // Show saved peripheral readings immediately, while the first hardware
         // poll is still running on the background thread.
         let _ = PostMessageW(hwnd, BATTERY_UPDATED, WPARAM(0), LPARAM(0));
-        let (wake, rx) = std::sync::mpsc::sync_channel(1);
+        let (wake, rx) = std::sync::mpsc::channel();
         let _ = BATTERY_WAKE.set(wake);
+        let mut manual = false;
         thread::spawn(move || loop {
             let start = Instant::now();
             let readings = battery::readings();
@@ -1712,13 +1731,20 @@ fn main() {
             let _ = PostMessageW(
                 HWND(notify_hwnd as *mut std::ffi::c_void),
                 BATTERY_UPDATED,
-                WPARAM(0),
+                WPARAM(manual as usize),
                 LPARAM(0),
             );
             if let Some(cache) = snapshot {
                 save_battery_cache(&cache);
             }
-            let _ = rx.recv_timeout(POLL.checked_sub(start.elapsed()).unwrap_or(POLL));
+            // Coalesce device notifications and clicks. A click during a
+            // hardware read always gets a subsequent, fresh poll.
+            manual = rx
+                .recv_timeout(POLL.checked_sub(start.elapsed()).unwrap_or(POLL))
+                .unwrap_or(false);
+            for request in rx.try_iter() {
+                manual |= request;
+            }
         });
         mirror::schedule_clock(hwnd);
         SetTimer(hwnd, fullscreen::TIMER, fullscreen::INTERVAL_MS, None);
@@ -1761,7 +1787,13 @@ mod tests {
                 ];
                 let (labels, width) = unsafe { layout(items, px(500, dpi), px(48, dpi), dpi) };
                 assert_eq!(labels.len(), 2);
-                (labels.into_iter().map(|pill| pill.bounds).collect::<Vec<_>>(), width)
+                (
+                    labels
+                        .into_iter()
+                        .map(|pill| pill.bounds)
+                        .collect::<Vec<_>>(),
+                    width,
+                )
             };
             assert_eq!(render(9, 8), render(100, 105));
             assert_eq!(render(19, 84), render(80, 95));
@@ -1856,7 +1888,10 @@ mod tests {
             .into_iter()
             .map(|t| (t.into(), "55%".into(), Accent::Battery(55)))
             .collect();
-        let style = Style { display: 2, ..Style::default() };
+        let style = Style {
+            display: 2,
+            ..Style::default()
+        };
         let (_, width) = unsafe { styled_layout(items.clone(), 500, 48, 96, style) };
         let (cards, _) = unsafe { layout(items.clone(), width, 48, 96) };
         assert_eq!(cards.len(), items.len());
@@ -1974,8 +2009,14 @@ mod tests {
                 ("22.12.2026".into(), "18:01".into(), Accent::Clock),
             ];
             unsafe {
-                let (_, exact_width) =
-                    measure_row(&items, px(48, dpi), dpi, side_padding(dpi), Style::default(), false);
+                let (_, exact_width) = measure_row(
+                    &items,
+                    px(48, dpi),
+                    dpi,
+                    side_padding(dpi),
+                    Style::default(),
+                    false,
+                );
                 let (labels, width) = layout(items, exact_width, px(48, dpi), dpi);
                 assert_eq!(width, exact_width);
                 assert_eq!(labels.len(), 5);

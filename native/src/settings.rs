@@ -1,6 +1,7 @@
 use super::*;
 use std::cell::Cell;
 mod visual;
+pub(super) use visual::battery_polled;
 
 const KEY: PCWSTR = w!("Software\\ComfyTray");
 const VALUE: PCWSTR = w!("Cards");
@@ -32,7 +33,14 @@ pub fn tips_enabled() -> bool {
 
 const PROFILES: PCWSTR = w!("Software\\ComfyTray\\Profiles");
 pub const DESIGNS: [&str; 8] = [
-    "Группы", "Карточки", "Без плашек", "Единая", "Контур", "Линии", "Капсулы", "Метки",
+    "Группы",
+    "Карточки",
+    "Без плашек",
+    "Единая",
+    "Контур",
+    "Линии",
+    "Капсулы",
+    "Метки",
 ];
 const ORDER: [u8; 10] = [7, 8, 9, 0, 1, 2, 3, 4, 5, 6];
 
@@ -416,7 +424,8 @@ pub unsafe fn popup(owner: HWND, from_settings: bool) {
             MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
         }
     };
-    visual::open(owner, monitor, pt);
+    let battery = target.is_some_and(|(bar, click)| tooltip::battery_at(click, bar));
+    visual::open(owner, monitor, pt, battery);
 }
 
 unsafe fn copy_from(owner: HWND, screen: &Screen, available: u32) -> Option<Profile> {

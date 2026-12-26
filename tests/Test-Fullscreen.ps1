@@ -38,6 +38,10 @@ function Test-Screen($screen, $overlay, $other) {
         Start-Sleep -Milliseconds 850
         if ([FullscreenTest]::IsWindowVisible($overlay)) { throw 'Overlay remains visible over a borderless fullscreen window.' }
         if ($otherWasVisible -and ![FullscreenTest]::IsWindowVisible($other)) { throw 'Overlay on the other monitor disappeared.' }
+        if ($screen.Primary -and $otherWasVisible) {
+            # Include a second UI Automation scan while the first display is fullscreen.
+            & "$PSScriptRoot\Test-Placement.ps1"
+        }
         $form.Bounds = $screen.WorkingArea
         [System.Windows.Forms.Application]::DoEvents()
         Start-Sleep -Milliseconds 2300

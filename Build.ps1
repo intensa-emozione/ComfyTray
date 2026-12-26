@@ -11,8 +11,14 @@ if ($env:CARGO_HOME) { $flags += "--remap-path-prefix=$env:CARGO_HOME=/cargo" }
 $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
 $manifest = "$PSScriptRoot\native\Cargo.toml"
 $env:CARGO_TARGET_DIR = "$env:TEMP\ComfyTray-build"
+$app = "$env:CARGO_TARGET_DIR\x86_64-pc-windows-gnu\release\ComfyTray.exe"
 if ($args.Count) {
     & cargo $args[0] --manifest-path $manifest --locked --release --target x86_64-pc-windows-gnu @($args | Select-Object -Skip 1)
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    if ($args[0] -eq 'build' -and (Test-Path -LiteralPath $app) -and
+        ($args -notcontains '--bin' -or $args -contains 'ComfyTray')) {
+        & "$PSScriptRoot\native\Set-Icon.ps1" -Path $app
+    }
 } else {
     $bins = @('ComfyTray')
     if (Test-Path -LiteralPath "$PSScriptRoot\native\resources\AMDFamily17.bin") {
@@ -21,6 +27,7 @@ if ($args.Count) {
     $binArgs = foreach ($bin in $bins) { '--bin'; $bin }
     & cargo build --manifest-path $manifest --locked --release --target x86_64-pc-windows-gnu @binArgs
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    & "$PSScriptRoot\native\Set-Icon.ps1" -Path $app
     foreach ($bin in $bins) {
         Copy-Item -LiteralPath "$env:CARGO_TARGET_DIR\x86_64-pc-windows-gnu\release\$bin.exe" -Destination $PSScriptRoot -Force
     }

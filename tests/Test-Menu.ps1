@@ -1,4 +1,4 @@
-param([switch]$ExitTest,[switch]$ToggleTest,[switch]$Edges,[switch]$Native,[switch]$Capture)
+param([switch]$ExitTest,[switch]$ToggleTest,[switch]$Edges,[switch]$Native,[switch]$Capture,[switch]$BatteryRefresh)
 $ErrorActionPreference='Stop'
 Add-Type @'
 using System;
@@ -37,6 +37,26 @@ public class MenuCheck {
         pid=processId;
         owner=Find(IntPtr.Zero,"ComfyTray.Controller");
         if(!Owned(owner)) throw new Exception("No ComfyTray controller");
+    }
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)]
+    static extern int GetWindowText(IntPtr h,System.Text.StringBuilder buf,int size);
+    public string BatteryStamp() {
+        var panel=Find(Find(IntPtr.Zero,"Shell_TrayWnd"),"ComfyTray.Battery");
+        Point start;
+        Rect r;
+        if(!Owned(panel) || !GetWindowRect(panel,out r) || !GetCursorPos(out start))
+            throw new Exception("Missing primary panel");
+        try {
+            SetCursorPos(r.left+(r.right-r.left)*8/100,(r.top+r.bottom)/2);
+            Thread.Sleep(1250);
+            var tip=Find(IntPtr.Zero,"ComfyTray.Tooltip");
+            var text=new System.Text.StringBuilder(1024);
+            if(!Owned(tip) || !IsWindowVisible(tip) || GetWindowText(tip,text,1024)==0)
+                throw new Exception("No tooltip");
+            var stamp=System.Text.RegularExpressions.Regex.Match(text.ToString(),@"\d\d:\d\d:\d\d");
+            if(!stamp.Success) throw new Exception("Expected a live battery reading");
+            return stamp.Value;
+        } finally { SetCursorPos(start.x,start.y); }
     }
     public void Refresh() {
         if(!Owned(owner) || !PostMessage(owner,0x7e,(IntPtr)32,IntPtr.Zero)) throw new Exception("Refresh failed");
@@ -195,6 +215,19 @@ try {
             $menu.Close()
             Start-Sleep -Milliseconds 110
         }
+        return
+    }
+    if ($BatteryRefresh) {
+        $times = foreach ($i in 1..2) {
+            $menu.Open($true,8,50)
+            if ($Capture) { $null = Save-Tab 'battery' $i }
+            $menu.Click(260,540)
+            $menu.Close()
+            $menu.BatteryStamp()
+        }
+        $elapsed = (([TimeSpan]::Parse($times[1]) - [TimeSpan]::Parse($times[0])).TotalSeconds + 86400) % 86400
+        if ($elapsed -lt 1 -or $elapsed -ge 10) { throw "No out-of-cycle battery reading: $times" }
+        Write-Host "PASS: consecutive manual battery polls: $times"
         return
     }
     foreach($screen in 'primary','secondary') {

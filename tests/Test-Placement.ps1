@@ -17,10 +17,10 @@ function Get-Bounds($hwnd, $class) {
     if ($hwnd -eq [IntPtr]::Zero -or ![Placement]::GetWindowRect($hwnd, [ref]$bounds)) { throw "Test window not found: $class" }
     $bounds
 }
-$exe = 'C:\Soft\ComfyTray.exe'
+$exe = Join-Path (Split-Path -Parent $PSScriptRoot) 'ComfyTray.exe'
 $p = Get-Process ComfyTray -ErrorAction SilentlyContinue | Select-Object -First 1
 $started = !$p
-if ($started) { $p = Start-Process $exe -PassThru }
+if ($started) { $p = Start-Process $exe -ArgumentList '--start' -WindowStyle Hidden -PassThru }
 try {
     Start-Sleep -Milliseconds 1200
     $parent = [Placement]::FindWindow('Shell_SecondaryTrayWnd', [IntPtr]::Zero)
@@ -31,9 +31,17 @@ try {
     $actual = $mirror.Bottom - $mirror.Top
     $expected = $bar.Bottom - $bar.Top
     Write-Host "Mirror: y=$($mirror.Top)..$($mirror.Bottom), height=$actual; second taskbar: y=$($bar.Top)..$($bar.Bottom), height=$expected"
-    if ($mirror.Right -ne $bar.Right -or $mirror.Top -ne $bar.Top -or $mirror.Bottom -ne $bar.Bottom) {
-        throw 'Mirror must share the secondary taskbar right edge and vertical bounds.'
+    # The default secondary profile must cover the clock, but leave a separate bell visible.
+    Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
+    $root = [Windows.Automation.AutomationElement]::FromHandle($parent)
+    $filter = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ClassNameProperty, 'SystemTray.OmniButtonRight')
+    $bell = $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $filter)
+    $right = $bar.Right
+    if ($bell -and !$bell.Current.IsOffscreen) { $right = $bell.Current.BoundingRectangle.Left }
+    if ($mirror.Right -ne $right -or $mirror.Top -ne $bar.Top -or $mirror.Bottom -ne $bar.Bottom) {
+        throw "Expected secondary panel ending at $right, got $($mirror.Right)"
     }
 } finally {
-    if ($started -and !$p.HasExited) { Start-Process $exe -Wait; [void]$p.WaitForExit(2000) }
+    if ($started -and !$p.HasExited) { Start-Process $exe -ArgumentList '--stop' -WindowStyle Hidden -Wait; [void]$p.WaitForExit(2000) }
 }

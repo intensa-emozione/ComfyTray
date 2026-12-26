@@ -1,4 +1,4 @@
-﻿#define Version "3.9.6"
+﻿#define Version "3.9.7"
 #define StartupName "ComfyTray (Setup)"
 #ifndef InputDir
   #define InputDir ".."
@@ -7,6 +7,7 @@
 #define HardwareHash GetSHA256OfFile(InputDir + "\hardware\HardwareSetup.exe")
 
 [Setup]
+SetupIconFile=..\native\resources\ComfyTray.ico
 AppId={{BA4894C3-0858-434D-ADBD-86C6D6637450}
 AppName=ComfyTray
 AppVersion={#Version}

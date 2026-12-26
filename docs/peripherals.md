@@ -1,4 +1,4 @@
-# Заряд периферии в ComfyTray 3.8
+# Заряд периферии в ComfyTray
 
 ## Bluetooth
 
