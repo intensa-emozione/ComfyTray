@@ -78,6 +78,7 @@ struct Content {
     bg: COLORREF,
     area: RECT,
     dpi: i32,
+    panel_dpi: i32,
     origin: (i32, i32),
     chart: Option<history::Chart>,
     sampled: Instant,
@@ -387,6 +388,24 @@ fn thermal_rows(accent: Accent) -> Option<i32> {
     }
 }
 
+// High scaling on HD displays can leave less room than a full thermal chart.
+// Use the largest fitting DPI, with exactly the same per-row rounding as paint_tip.
+fn popup_scale(
+    screen: RECT,
+    anchor: RECT,
+    requested: i32,
+    min_width: i32,
+    base_height: i32,
+    rows: i32,
+) -> Option<(i32, i32)> {
+    let room = (anchor.top - screen.top).max(screen.bottom - anchor.bottom);
+    let width = screen.right - screen.left;
+    (96..=requested).rev().find_map(|dpi| {
+        let h = px(base_height, dpi) + rows * px(21, dpi);
+        (h + px(7, dpi) <= room && px(min_width, dpi) <= width).then_some((dpi, h))
+    })
+}
+
 unsafe fn show(
     panel: HWND,
     anchor: RECT,
@@ -415,9 +434,12 @@ unsafe fn show(
         Accent::Cpu(_) | Accent::Gpu(_) | Accent::Internet(_)
     );
     let visible = IsWindowVisible(hwnd).as_bool();
-    let (previous_area, same_origin, same_text, unchanged) = CONTENT.with(|c| {
+    let (previous_layout, same_origin, same_text, unchanged) = CONTENT.with(|c| {
         let content = c.borrow();
-        let Some(old) = content.as_ref().filter(|old| visible && old.dpi == dpi) else {
+        let Some(old) = content
+            .as_ref()
+            .filter(|old| visible && old.panel_dpi == dpi)
+        else {
             return (None, false, false, false);
         };
         let same_text = old.text == text;
@@ -427,7 +449,7 @@ unsafe fn show(
             && old.bg == bg
             && old.color == color
             && (!graph || now.duration_since(old.sampled) < Duration::from_secs(1));
-        (Some(old.area), same_origin, same_text, unchanged)
+        (Some((old.area, old.dpi)), same_origin, same_text, unchanged)
     });
     if unchanged {
         return;
@@ -439,25 +461,6 @@ unsafe fn show(
     let reserved = thermal_rows(accent);
     let chart = history::chart(accent);
     let rows = (text.lines().count() as i32).max(reserved.unwrap_or(0));
-    let h = px(chart.as_ref().map_or(20, |c| c.height() + 26), dpi) + px(21, dpi) * rows;
-    // CONTENT is cleared on a change of target. During a hover, changes to
-    // digits or optional readings must not move or reshape the visible popup.
-    if same_origin
-        && previous_area.is_some_and(|area| area.bottom == h)
-        && (reserved.is_some() || same_text)
-    {
-        CONTENT.with(|c| {
-            if let Some(old) = c.borrow_mut().as_mut() {
-                old.text = text;
-                old.color = color;
-                old.bg = bg;
-                old.chart = chart;
-                old.sampled = now;
-            }
-        });
-        let _ = InvalidateRect(hwnd, None, false);
-        return;
-    }
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -472,6 +475,36 @@ unsafe fn show(
         return;
     }
     let screen = info.rcMonitor;
+    let min_width = match accent {
+        Accent::Cpu(_) | Accent::Gpu(_) => 344,
+        Accent::Internet(_) => 300,
+        _ => 178,
+    };
+    let panel_dpi = dpi;
+    let base_height = chart.as_ref().map_or(20, |c| c.height() + 26);
+    let Some((dpi, h)) = popup_scale(screen, anchor, panel_dpi, min_width, base_height, rows)
+    else {
+        dismiss();
+        return;
+    };
+    // CONTENT is cleared on a change of target. During a hover, changes to
+    // digits or optional readings must not move or reshape the visible popup.
+    if same_origin
+        && previous_layout.is_some_and(|(area, old_dpi)| area.bottom == h && old_dpi == dpi)
+        && (reserved.is_some() || same_text)
+    {
+        CONTENT.with(|c| {
+            if let Some(old) = c.borrow_mut().as_mut() {
+                old.text = text;
+                old.color = color;
+                old.bg = bg;
+                old.chart = chart;
+                old.sampled = now;
+            }
+        });
+        let _ = InvalidateRect(hwnd, None, false);
+        return;
+    }
     let dc = CreateCompatibleDC(None);
     let font = make_font(px(14, dpi), 600);
     let old = SelectObject(dc, font);
@@ -479,11 +512,6 @@ unsafe fn show(
     SelectObject(dc, old);
     let _ = DeleteObject(font);
     let _ = DeleteDC(dc);
-    let min_width = match accent {
-        Accent::Cpu(_) | Accent::Gpu(_) => 344,
-        Accent::Internet(_) => 300,
-        _ => 178,
-    };
     let w = width
         .clamp(px(min_width, dpi), px(420, dpi))
         .min(screen.right - screen.left);
@@ -505,12 +533,13 @@ unsafe fn show(
             bg,
             area,
             dpi,
+            panel_dpi,
             origin,
             chart,
             sampled: now,
         }))
     });
-    let resized = previous_area != Some(area);
+    let resized = previous_layout != Some((area, dpi));
     if resized {
         let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, px(16, dpi), px(16, dpi));
         if SetWindowRgn(hwnd, region, false) == 0 {
@@ -535,6 +564,22 @@ unsafe fn show(
     }
     let _ = InvalidateRect(hwnd, None, false);
     let _ = UpdateWindow(hwnd);
+}
+
+#[test]
+fn thermal_popups_fit_above_or_below_the_taskbar() {
+    for &(w, h, dpi) in crate::display_tests::DISPLAYS {
+        let screen = rect(-w, -h, 0, 0);
+        let bar = px(48, dpi);
+        for anchor in [rect(-w, -bar, 0, 0), rect(-w, -h, 0, -h + bar)] {
+            let (scale, height) = popup_scale(screen, anchor, dpi, 344, 148, 8).unwrap();
+            assert!(scale <= dpi && px(344, scale) <= w);
+            assert!(height + px(7, scale) + bar <= h);
+            if px(344, dpi) <= w && px(148, dpi) + 8 * px(21, dpi) + px(7, dpi) + bar <= h {
+                assert_eq!(scale, dpi);
+            }
+        }
+    }
 }
 
 fn text_rows(text: &str) -> impl Iterator<Item = (usize, &str)> {
@@ -562,14 +607,9 @@ unsafe fn paint_tip(hwnd: HWND) {
         for (i, line) in text_rows(&c.text) {
             SetTextColor(mem, if i == 0 { c.color } else { text_color(c.bg) });
             let top = px(10, dpi) + i as i32 * px(21, dpi);
-            let mut row = rect(px(14, dpi), top, w - px(14, dpi), top + px(21, dpi));
+            let row = rect(px(14, dpi), top, w - px(14, dpi), top + px(21, dpi));
             let mut units: Vec<_> = line.encode_utf16().collect();
-            DrawTextW(
-                mem,
-                &mut units,
-                &mut row,
-                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
+            smooth_text(mem, &mut units, row, DT_LEFT, false);
             if i == 0 {
                 SelectObject(mem, body);
             }

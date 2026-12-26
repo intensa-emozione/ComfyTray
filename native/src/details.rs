@@ -222,10 +222,38 @@ type Load = unsafe extern "C" fn(Device, *mut u32) -> i32;
 type Memory = unsafe extern "C" fn(Device, *mut u64) -> i32;
 type Clock = unsafe extern "C" fn(Device, u32, *mut u32) -> i32;
 
+// nvml.h: nvmlFanSpeedInfo_v1_t, passed to nvmlDeviceGetFanSpeedRPM.
+#[repr(C)]
+struct FanSpeedInfo {
+    version: u32,
+    fan: u32,
+    speed: u32,
+}
+
+type FanRpm = unsafe extern "C" fn(Device, *mut FanSpeedInfo) -> i32;
+
+fn fastest_fan(count: u32, mut read: impl FnMut(&mut FanSpeedInfo) -> i32) -> Option<u32> {
+    if count > 32 {
+        return None;
+    }
+    (0..count)
+        .filter_map(|fan| {
+            let mut info = FanSpeedInfo {
+                version: (1 << 24) | std::mem::size_of::<FanSpeedInfo>() as u32,
+                fan,
+                speed: u32::MAX,
+            };
+            (read(&mut info) == 0 && info.speed <= 30_000).then_some(info.speed)
+        })
+        .max()
+}
+
 struct Nvml {
     handle: Handle,
     name: Option<Name>,
     load: Option<Load>,
+    fan_count: Option<Load>,
+    fan_rpm: Option<FanRpm>,
     memory: Option<Memory>,
     clock: Option<Clock>,
     power: Option<Load>,
@@ -252,6 +280,10 @@ impl Nvml {
                             .map(|f| transmute::<_, Name>(f)),
                         load: GetProcAddress(dll, s!("nvmlDeviceGetUtilizationRates"))
                             .map(|f| transmute::<_, Load>(f)),
+                        fan_count: GetProcAddress(dll, s!("nvmlDeviceGetNumFans"))
+                            .map(|f| transmute::<_, Load>(f)),
+                        fan_rpm: GetProcAddress(dll, s!("nvmlDeviceGetFanSpeedRPM"))
+                            .map(|f| transmute::<_, FanRpm>(f)),
                         memory: GetProcAddress(dll, s!("nvmlDeviceGetMemoryInfo"))
                             .map(|f| transmute::<_, Memory>(f)),
                         clock: GetProcAddress(dll, s!("nvmlDeviceGetClockInfo"))
@@ -311,9 +343,16 @@ pub fn gpu() -> String {
             }
         }
         let mut rates = [0u32; 2]; // nvmlUtilization_t: gpu, memory
-        if api.load.is_some_and(|f| f(device, rates.as_mut_ptr()) == 0) && rates[0] <= 100 {
-            lines.push(format!("Загрузка: {}%", rates[0]));
-        }
+        let load = (api.load.is_some_and(|f| f(device, rates.as_mut_ptr()) == 0) && rates[0] <= 100)
+            .then_some(rates[0]);
+        let rpm = api.fan_count.zip(api.fan_rpm).and_then(|(count, read)| {
+            let mut fans = 0;
+            if count(device, &mut fans) != 0 {
+                return None;
+            }
+            fastest_fan(fans, |info| read(device, info))
+        });
+        lines.extend(crate::gpu::load_and_fan(load, rpm));
         let mut mhz = 0;
         if api.clock.is_some_and(|f| f(device, 0, &mut mhz) == 0) && (1..=12000).contains(&mhz) {
             lines.push(format!("Частота GPU: {mhz} МГц"));
@@ -514,6 +553,20 @@ pub fn vpn() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvml_fans_ignore_errors_and_keep_measured_zero() {
+        assert_eq!(fastest_fan(0, |_| unreachable!()), None);
+        assert_eq!(fastest_fan(u32::MAX, |_| unreachable!()), None);
+        let sample = |info: &mut FanSpeedInfo| {
+            assert_eq!(info.version, 0x0100000c);
+            info.speed = [0, 1700, 2300, 1600, 31000, 2700][info.fan as usize];
+            if info.fan == 5 { 3 } else { 0 }
+        };
+        assert_eq!(fastest_fan(1, sample), Some(0));
+        assert_eq!(fastest_fan(6, sample), Some(2300));
+        assert_eq!(fastest_fan(2, |_| 3), None);
+    }
 
     #[test]
     fn clock_includes_boost_and_rejects_bad_samples() {

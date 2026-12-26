@@ -3,6 +3,8 @@ mod alerts;
 mod appearance;
 mod battery;
 mod details;
+#[cfg(test)]
+mod display_tests;
 mod fullscreen;
 mod gpu;
 mod history;
@@ -865,7 +867,7 @@ unsafe fn make_font(size: i32, weight: i32) -> HFONT {
         1,
         0,
         0,
-        5,
+        CLEARTYPE_QUALITY.0.into(),
         0,
         w!("Segoe UI"),
     )
@@ -990,7 +992,7 @@ unsafe fn draw_group(
         let _ = DeleteObject(border);
     }
     if pills.len() > 1 && (style.design >= 2 || pills[0].accent.group() == Group::Status) {
-        let line = CreateSolidBrush(style.blend(mix_color(background, foreground, 25), background));
+        let line = CreateSolidBrush(style.blend(mix_color(background, foreground, 20), background));
         for pair in pills.windows(2) {
             if style.design == 2 && pair[0].accent.group() == pair[1].accent.group() {
                 continue;
@@ -1014,9 +1016,118 @@ unsafe fn draw_group(
     }
 }
 
+// Sample text and icons at triple resolution. Copy the exact background
+// first so warning waves and transparent areas stay intact at glyph edges.
+unsafe fn draw_run(dc: HDC, text: &mut [u16], bounds: RECT, align_ink: bool) {
+    smooth_text(dc, text, bounds, DT_CENTER, align_ink);
+}
+
+unsafe fn smooth_text(
+    dc: HDC,
+    text: &mut [u16],
+    bounds: RECT,
+    alignment: DRAW_TEXT_FORMAT,
+    align_ink: bool,
+) {
+    const SCALE: i32 = 3;
+    let (w, h) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+    if w <= 0 || h <= 0 || text.is_empty() || !RectVisible(dc, &bounds).as_bool() {
+        return;
+    }
+    let mut font = LOGFONTW::default();
+    let len = size_of::<LOGFONTW>() as i32;
+    if GetObjectW(
+        GetCurrentObject(dc, OBJ_FONT),
+        len,
+        Some((&mut font as *mut LOGFONTW).cast()),
+    ) != len
+    {
+        return draw_native_run(dc, text, bounds, alignment, align_ink);
+    }
+    font.lfHeight *= SCALE;
+    font.lfQuality = ANTIALIASED_QUALITY;
+    let large = CreateFontIndirectW(&font);
+    let src = CreateCompatibleDC(dc);
+    let mut painted = false;
+    if !src.is_invalid() && !large.is_invalid() {
+        let old_font = SelectObject(src, large);
+        let mut size = SIZE::default();
+        let _ = GetTextExtentPoint32W(src, text, &mut size);
+        // Hinting can round advances differently at each size. Fit the
+        // full run before reducing it to its original layout slot.
+        let sw = if alignment == DT_CENTER {
+            (w * SCALE).max(size.cx)
+        } else {
+            // Long tooltip descriptions retain normal ellipsis behavior.
+            w * SCALE
+        };
+        let sh = h * SCALE;
+        let bitmap = CreateCompatibleBitmap(dc, sw, sh);
+        if !bitmap.is_invalid() {
+            let old_image = SelectObject(src, bitmap);
+            if StretchBlt(
+                src,
+                0,
+                0,
+                sw,
+                sh,
+                dc,
+                bounds.left,
+                bounds.top,
+                w,
+                h,
+                SRCCOPY,
+            )
+            .as_bool()
+            {
+                SetBkMode(src, TRANSPARENT);
+                SetTextColor(src, GetTextColor(dc));
+                draw_native_run(src, text, rect(0, 0, sw, sh), alignment, align_ink);
+                let old_mode = SetStretchBltMode(dc, HALFTONE);
+                let mut origin = POINT::default();
+                let _ = SetBrushOrgEx(dc, 0, 0, Some(&mut origin));
+                painted = StretchBlt(
+                    dc,
+                    bounds.left,
+                    bounds.top,
+                    w,
+                    h,
+                    src,
+                    0,
+                    0,
+                    sw,
+                    sh,
+                    SRCCOPY,
+                )
+                .as_bool();
+                SetStretchBltMode(dc, STRETCH_BLT_MODE(old_mode));
+                let _ = SetBrushOrgEx(dc, origin.x, origin.y, None);
+            }
+            SelectObject(src, old_image);
+            let _ = DeleteObject(bitmap);
+        }
+        SelectObject(src, old_font);
+    }
+    if !src.is_invalid() {
+        let _ = DeleteDC(src);
+    }
+    if !large.is_invalid() {
+        let _ = DeleteObject(large);
+    }
+    if !painted {
+        draw_native_run(dc, text, bounds, alignment, align_ink);
+    }
+}
+
 // DT_VCENTER centers the font's line box. Fluent icons, digits and lowercase
 // labels have different ink bounds inside that box, even at the same DPI.
-unsafe fn draw_run(dc: HDC, text: &mut [u16], mut bounds: RECT, align_ink: bool) {
+unsafe fn draw_native_run(
+    dc: HDC,
+    text: &mut [u16],
+    mut bounds: RECT,
+    alignment: DRAW_TEXT_FORMAT,
+    align_ink: bool,
+) {
     if align_ink {
         let one = FIXED { value: 1, fract: 0 };
         let identity = MAT2 {
@@ -1050,7 +1161,7 @@ unsafe fn draw_run(dc: HDC, text: &mut [u16], mut bounds: RECT, align_ink: bool)
         dc,
         text,
         &mut bounds,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        alignment | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
 }
 
@@ -1079,14 +1190,19 @@ unsafe fn draw_pill(
     let pad = pill.pad.min((room - value_width).max(0) / 2);
     let left = bounds.left + pad;
     let right = bounds.right - pad;
-    let split = (right - value_width).max(left);
+    // Center shorter readings within the reserved numeric slot. Keep the
+    // icon fixed when the charge or temperature gains another digit.
+    let mut split = (right - value_width).max(left);
+    if let Some((_, width)) = pill.icon.filter(|_| pill.title.is_empty()) {
+        split -= (split - left - width - content_gap(dpi)).max(0) / 2;
+    }
     let mut title_bounds = rect(
         left,
         content_top,
         (split - spacing).max(left),
         content_bottom,
     );
-    let value_bounds = rect(split, content_top, right, content_bottom);
+    let value_bounds = rect(split, content_top, split + value_width, content_bottom);
     let accent = style.accent(pill.accent);
     let color = if warning || accent == rgb(245, 247, 251) {
         foreground
@@ -1096,10 +1212,10 @@ unsafe fn draw_pill(
         accent
     };
     let title_color = mix_color(
-        mix_color(foreground, background, 19),
+        mix_color(foreground, background, 23),
         color,
         if pill.accent == Accent::Clock || style.display == appearance::ICONS {
-            55
+            48
         } else {
             15
         },

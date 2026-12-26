@@ -1,6 +1,6 @@
 [package]
 name = "comfy-tray"
-version = "3.9.3"
+version = "3.9.5"
 edition = "2021"
 
 [[bin]]

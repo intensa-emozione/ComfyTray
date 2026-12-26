@@ -22,14 +22,13 @@ pub struct Chip {
     pub deciwatts: Option<i32>,
     pub mhz: Option<i32>,
     pub load: Option<i32>,
+    pub fan_rpm: Option<u32>,
 }
 
 impl Chip {
     pub fn details(self) -> String {
         let mut lines = vec!["HWiNFO".to_owned()];
-        if let Some(v) = self.load {
-            lines.push(format!("Загрузка: {v}%"));
-        }
+        lines.extend(crate::gpu::load_and_fan(self.load.map(|v| v as u32), self.fan_rpm));
         if let Some(v) = self.mhz {
             lines.push(format!("Частота GPU: {v} МГц"));
         }
@@ -131,6 +130,14 @@ fn parse(data: &[u8], now: u64) -> Option<Snapshot> {
                     chip.degrees = v.round() as i32;
                     *rank = priority;
                 }
+            }
+            // SENSOR_TYPE_FAN = 3 in hwisenssm2.h. Type 4 is current.
+            (3, false, name)
+                if name.starts_with(b"GPU Fan")
+                    && unit.eq_ignore_ascii_case(b"RPM")
+                    && (0.0..=30_000.0).contains(&v) =>
+            {
+                chip.fan_rpm = chip.fan_rpm.max(Some(v.round() as u32));
             }
             (5, true, b"CPU Package Power")
             | (5, false, b"GPU Power" | b"GPU Package Power" | b"GPU Total Board Power")
@@ -338,6 +345,35 @@ mod tests {
                 row[12..140].fill(0);
                 row[12..12 + name.len()].copy_from_slice(name.as_bytes());
                 assert_eq!(parse(&b, 101).unwrap().cpu.unwrap().degrees, 62);
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_fan_uses_rpm_from_the_selected_adapter_only() {
+        for version in [1, 2] {
+            let mut b = fixture(version);
+            let rs = number(&b, 36) as usize;
+            let fan = number(&b, 32) as usize + 7 * rs;
+            for (device, unit, value, expected) in [
+                (1, "RPM", 1523.0f64, Some(1523)),
+                (1, "rpm", 0.0, Some(0)),
+                (1, "%", 84.0, None),
+                (1, "RPM", -1.0, None),
+                (2, "RPM", 1900.0, None),
+            ] {
+                let row = &mut b[fan..][..rs];
+                row.fill(0);
+                row[0] = 3;
+                row[4] = device;
+                row[12..22].copy_from_slice(b"GPU Fan #1");
+                row[268..268 + unit.len()].copy_from_slice(unit.as_bytes());
+                row[284..292].copy_from_slice(&value.to_le_bytes());
+                let chip = parse(&b, 101).unwrap().gpu.unwrap();
+                assert_eq!(chip.fan_rpm, expected);
+                assert_eq!(chip.details().contains("об/мин"), expected.is_some());
+                b[fan] = 4;
+                assert_eq!(parse(&b, 101).unwrap().gpu.unwrap().fan_rpm, None);
             }
         }
     }

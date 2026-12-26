@@ -907,29 +907,33 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 
 #[test]
 fn settings_fit_above_taskbar_at_mixed_dpi() {
-    for (work, dpi) in [
-        (rect(0, 0, 1920, 1032), 96),
-        (rect(1920, 0, 4480, 1516), 168),
-        (rect(-1366, -720, 0, -48), 144),
-    ] {
-        for x in [work.left, work.right - 1] {
-            let (r, scale) = placement(
-                work,
-                POINT {
-                    x,
-                    y: work.bottom + 1,
-                },
-                dpi,
-            );
-            assert!(
-                scale <= dpi
-                    && r.left >= work.left
-                    && r.right <= work.right
-                    && r.top >= work.top
-                    && r.bottom <= work.bottom
-            );
-            assert_eq!(r.right - r.left, px(WIDTH, scale));
-            assert_eq!(r.bottom - r.top, px(HEIGHT, scale));
+    for &(width, height, dpi) in crate::display_tests::DISPLAYS {
+        let work = rect(-width, -height, 0, -px(48, dpi));
+        for work in [work, rect(1920, 0, 1920 + width, height - px(48, dpi))] {
+            check_settings_bounds(work, dpi);
         }
+    }
+}
+
+#[cfg(test)]
+fn check_settings_bounds(work: RECT, dpi: i32) {
+    for x in [work.left, work.right - 1] {
+        let (r, scale) = placement(
+            work,
+            POINT {
+                x,
+                y: work.bottom + 1,
+            },
+            dpi,
+        );
+        assert!(
+            scale <= dpi
+                && r.left >= work.left
+                && r.right <= work.right
+                && r.top >= work.top
+                && r.bottom <= work.bottom
+        );
+        assert_eq!(r.right - r.left, px(WIDTH, scale));
+        assert_eq!(r.bottom - r.top, px(HEIGHT, scale));
     }
 }

@@ -6,6 +6,17 @@ pub enum Source {
     Sensor(u64),
 }
 
+// A single row keeps the chart in place when a driver omits fan telemetry.
+// For boards with several fans, display the highest current tachometer reading.
+pub fn load_and_fan(load: Option<u32>, rpm: Option<u32>) -> Option<String> {
+    match (load, rpm) {
+        (Some(load), Some(rpm)) => Some(format!("Загрузка: {load}% · Вентилятор: {rpm} об/мин")),
+        (Some(load), None) => Some(format!("Загрузка: {load}%")),
+        (None, Some(rpm)) => Some(format!("Вентилятор: {rpm} об/мин")),
+        (None, None) => None,
+    }
+}
+
 impl Source {
     pub fn details(self) -> String {
         match self {

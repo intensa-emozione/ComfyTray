@@ -223,6 +223,49 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "isolate process-wide GDI counts from parallel tests"]
+    fn smooth_rows_release_graphics_objects() {
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS,
+        };
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let bitmap = CreateBitmap(800, 144, 1, 32, None);
+            let previous = SelectObject(dc, bitmap);
+            let count = || GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+            let before = count();
+            for frame in 0..500 {
+                let dpi = [96, 120, 144, 168, 192, 288][frame % 6];
+                let style = Style {
+                    display: ICONS,
+                    design: (frame % 4) as u8,
+                    ..Style::default()
+                };
+                let items = vec![
+                    ("Мышь".into(), "8%!".into(), Accent::Battery(8)),
+                    ("CPU".into(), "102°C".into(), Accent::Cpu(Some(102))),
+                ];
+                let (cards, _) = styled_layout(items, 800, px(48, dpi), dpi, style);
+                let bg = if frame % 2 == 0 {
+                    rgb(32, 35, 38)
+                } else {
+                    rgb(240, 240, 240)
+                };
+                draw_row(dc, &cards, bg, dpi, style, Some(frame as u64 * 66));
+            }
+            let _ = GdiFlush();
+            let after = count();
+            SelectObject(dc, previous);
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(dc);
+            assert!(
+                before > 0 && after <= before + 2,
+                "GDI: {before} -> {after}"
+            );
+        }
+    }
+
+    #[test]
     fn icon_clock_keeps_the_date() {
         let render = |date: &str| unsafe {
             styled_layout(
@@ -382,12 +425,8 @@ mod tests {
                 let x = px(24, dpi);
                 SetTextColor(dc, rgb(183, 192, 209));
                 let mut title: Vec<u16> = name.encode_utf16().collect();
-                DrawTextW(
-                    dc,
-                    &mut title,
-                    &mut rect(x, y, w, y + px(26, dpi)),
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                );
+                let heading = rect(x, y, w - x, y + px(26, dpi));
+                smooth_text(dc, &mut title, heading, DT_LEFT, false);
                 let (mut row, _) = styled_layout(items.clone(), w - x * 2, px(48, dpi), dpi, style);
                 assert_eq!(row.len(), items.len());
                 for p in &mut row {
