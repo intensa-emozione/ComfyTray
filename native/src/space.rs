@@ -43,43 +43,29 @@ struct Span {
     bounds: RECT,
     dpi: i32,
     edges: (i32, i32),
-    clock_left: Option<i32>,
 }
 static LAST: Mutex<Vec<Span>> = Mutex::new(Vec::new());
 
-// Explorer may split the notification bell off the clock. Resolve the
-// rightmost OmniButton against that boundary, independent of UIA traversal order.
-fn secondary_edges(bar: RECT, tray: &[(String, RECT)]) -> (i32, Option<i32>) {
-    let edge = tray
+// Reserve all native tray controls, including combined and split clock/bell
+// buttons. A transient UIA scan may report only the bell or no tray at all.
+fn secondary_edge(bar: RECT, tray: &[(String, RECT)], dpi: i32) -> i32 {
+    let edge = tray.iter().map(|(_, r)| r.left).min().unwrap_or(bar.right);
+    if tray
         .iter()
-        .filter(|(class, _)| class == "SystemTray.OmniButtonRight")
-        .map(|(_, r)| r.left)
-        .min()
-        .unwrap_or(bar.right);
-    let clock = tray
-        .iter()
-        .filter(|(class, r)| {
-            class == "SystemTray.OmniButton"
-                && r.right <= edge
-                && edge - r.right <= (bar.bottom - bar.top) / 2
-        })
-        .max_by_key(|(_, r)| r.right)
-        .map(|(_, r)| r.left);
-    let right = tray
-        .iter()
-        .filter(|(class, r)| class != "SystemTray.OmniButton" || Some(r.left) != clock)
-        .map(|(_, r)| r.left)
-        .min()
-        .unwrap_or(bar.right);
-    (right, clock)
+        .any(|(class, _)| class == "SystemTray.OmniButton")
+    {
+        edge
+    } else {
+        edge.min(bar.right - crate::px(168, dpi)).max(bar.left)
+    }
 }
 
-pub fn edges(bar: HWND, bounds: RECT, dpi: i32) -> Option<(i32, i32, Option<i32>)> {
+pub fn edges(bar: HWND, bounds: RECT, dpi: i32) -> Option<(i32, i32)> {
     LAST.lock()
         .ok()?
         .iter()
         .find(|s| s.bar == bar.0 as usize && s.bounds == bounds && s.dpi == dpi)
-        .map(|s| (s.edges.0, s.edges.1, s.clock_left))
+        .map(|s| s.edges)
 }
 
 pub unsafe fn bars() -> Vec<(HWND, bool)> {
@@ -174,18 +160,15 @@ impl Scanner {
                 left = left.max(rect.right.min(bar.right));
             }
         }
-        let (right, clock_left) = if primary {
-            (right, None)
-        } else {
-            secondary_edges(bar, &tray)
-        };
+        if !primary {
+            right = secondary_edge(bar, &tray, dpi);
+        }
         // A full bar is a valid observation, distinct from a missing UI tree.
         Ok((left > bar.left).then_some(Span {
             bar: hwnd.0 as usize,
             bounds: bar,
             dpi,
             edges: (left, right),
-            clock_left,
         }))
     }
 }
@@ -313,7 +296,6 @@ mod tests {
             bounds: crate::rect(1920, 1516, 4480, 1600),
             dpi: 168,
             edges: (2786, 4480),
-            clock_left: Some(4354),
         };
         let mut cache = Vec::new();
         remember(&mut cache, 2, Some(span), now, false);
@@ -336,7 +318,6 @@ mod tests {
             bounds: RECT::default(),
             dpi: 96,
             edges: (100, 400),
-            clock_left: None,
         };
         let mut cache = Vec::new();
         remember(&mut cache, 1, Some(span), now, false);
@@ -355,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn separate_notification_bell_does_not_push_the_panel_left_of_the_clock() {
+    fn native_clock_and_bell_are_always_outside_the_panel() {
         let bar = crate::rect(1920, 1516, 4480, 1600);
         let bell = (
             "SystemTray.OmniButtonRight".into(),
@@ -366,18 +347,20 @@ mod tests {
             crate::rect(4305, 1516, 4417, 1600),
         );
         let mut tray = vec![bell, clock];
-        assert_eq!(secondary_edges(bar, &tray), (4424, Some(4305)));
+        assert_eq!(secondary_edge(bar, &tray, 168), 4305);
+        assert!(secondary_edge(bar, &tray[..1], 168) < 4305);
+        assert!(secondary_edge(bar, &[], 168) < 4305);
         tray.reverse();
-        assert_eq!(secondary_edges(bar, &tray), (4424, Some(4305)));
+        assert_eq!(secondary_edge(bar, &tray, 168), 4305);
         tray.pop();
-        assert_eq!(secondary_edges(bar, &tray), (4305, None));
+        assert_eq!(secondary_edge(bar, &tray, 168), 4305);
         tray[0].1.right = 4466;
-        assert_eq!(secondary_edges(bar, &tray), (4480, Some(4305)));
+        assert_eq!(secondary_edge(bar, &tray, 168), 4305);
         tray.push((
             "SystemTray.Other".into(),
             crate::rect(4200, 1516, 4298, 1600),
         ));
-        assert_eq!(secondary_edges(bar, &tray), (4200, Some(4305)));
+        assert_eq!(secondary_edge(bar, &tray, 168), 4200);
     }
 
     #[test]
@@ -389,12 +372,11 @@ mod tests {
                 bounds,
                 dpi: 144,
                 edges: (-1900 + id as i32, -1),
-                clock_left: Some(-100),
             });
         }
         for id in 1..=4 {
             let bar = HWND(id as _);
-            assert_eq!(edges(bar, bounds, 144), Some((-1900 + id, -1, Some(-100))));
+            assert_eq!(edges(bar, bounds, 144), Some((-1900 + id, -1)));
             assert_eq!(edges(bar, bounds, 96), None);
             assert_eq!(edges(bar, RECT::default(), 144), None);
         }

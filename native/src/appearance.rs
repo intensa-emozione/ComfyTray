@@ -18,7 +18,6 @@ pub fn icon(title: &str, kind: Accent) -> char {
         Accent::Internet(_) => '\u{e774}', // Globe
         Accent::Vpn(_) => '\u{e705}',      // Shield with keyhole
         Accent::Language => '\u{f2b7}',
-        Accent::Clock => '\u{e917}',
     }
 }
 
@@ -89,13 +88,6 @@ impl Style {
             Accent::Internet(Some(false)) => hot,
             Accent::Internet(_) | Accent::Vpn(_) => positive,
             Accent::Language => language,
-            Accent::Clock => {
-                if self.palette == 1 {
-                    cool
-                } else {
-                    middle
-                }
-            }
             _ => original,
         }
     }
@@ -119,7 +111,6 @@ impl Style {
                         };
                         *title = short + suffix;
                     }
-                    Accent::Clock => *title = title.chars().take(5).collect(),
                     _ => {}
                 }
             }
@@ -142,7 +133,6 @@ mod tests {
     #[test]
     fn icon_centers_match_visible_text() {
         let items = vec![
-            ("23.12.2026".into(), "10:35".into(), Accent::Clock),
             ("Мышь".into(), "50%".into(), Accent::Battery(50)),
             ("Клавиатура".into(), "71%".into(), Accent::Battery(71)),
             ("Наушники".into(), "69%".into(), Accent::Battery(69)),
@@ -198,19 +188,6 @@ mod tests {
                         let b = center(split, right);
                         if (a - b).abs() > 2 || (a - h).abs() > 2 || (b - h).abs() > 2 {
                             errors.push((dpi, font, p.accent, a - h, b - h));
-                        }
-                        if p.accent == Accent::Clock {
-                            let date = center(end, split);
-                            // Reported case: 175% scaling, 14 pt, even pixel heights.
-                            if dpi == 168 && font == 14 {
-                                assert_eq!((a, date, b), (h, h, h));
-                            }
-                            assert!(
-                                (date - h).abs() <= 2
-                                    && (a - date).abs() <= 2
-                                    && (b - date).abs() <= 2,
-                                "{dpi} {font}: clock {a}, date {date}, time {b}"
-                            );
                         }
                     }
                     SelectObject(dc, prev);
@@ -272,29 +249,6 @@ mod tests {
     }
 
     #[test]
-    fn icon_clock_keeps_the_date() {
-        let render = |date: &str| unsafe {
-            styled_layout(
-                vec![(date.into(), "10:35".into(), Accent::Clock)],
-                600,
-                84,
-                168,
-                Style {
-                    display: ICONS,
-                    font: 14,
-                    ..Style::default()
-                },
-            )
-        };
-        let (clock, width) = render("23.12.2026");
-        assert_eq!(clock[0].full_title, "23.12.2026");
-        assert_eq!(clock[0].title, "23.12.2026");
-        assert_eq!(clock[0].value, "10:35");
-        assert!(clock[0].icon.is_some());
-        assert!(width > render("").1 + px(50, 168));
-    }
-
-    #[test]
     fn windows_supplies_distinct_card_icons() {
         let battery = Accent::Battery(42);
         let mut codes = vec![
@@ -306,7 +260,6 @@ mod tests {
             icon("", Accent::Internet(None)),
             icon("VPN", Accent::Vpn(None)),
             icon("", Accent::Language),
-            icon("", Accent::Clock),
         ];
         codes.extend(
             (0..=100)
@@ -412,7 +365,6 @@ mod tests {
             ("".into(), "В сети".into(), Accent::Internet(Some(true))),
             ("VPN".into(), "вкл".into(), Accent::Vpn(Some(true))),
             ("".into(), "RU".into(), Accent::Language),
-            ("23.12.2026".into(), "18:25".into(), Accent::Clock),
         ];
         unsafe {
             let dc = CreateCompatibleDC(None);
@@ -495,7 +447,6 @@ mod tests {
     #[test]
     fn custom_order_and_labels_survive_all_designs() {
         let items = vec![
-            ("23.12.2026".into(), "17:35".into(), Accent::Clock),
             ("Клавиатура".into(), "17%!".into(), Accent::Battery(17)),
             ("GPU".into(), "64°C".into(), Accent::Gpu(Some(64))),
             ("Мышь".into(), "17%!".into(), Accent::Battery(17)),
@@ -527,14 +478,7 @@ mod tests {
                                         assert!(p.title.is_empty());
                                     } else if display == ICONS {
                                         assert_eq!(p.icon.unwrap().0, icon(name, *kind));
-                                        assert_eq!(
-                                            p.title,
-                                            if *kind == Accent::Clock {
-                                                name.as_str()
-                                            } else {
-                                                ""
-                                            }
-                                        );
+                                        assert!(p.title.is_empty());
                                     }
                                 }
                             }

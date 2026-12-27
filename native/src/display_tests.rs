@@ -27,7 +27,7 @@ fn taskbar_cards_fit_hd_through_uhd() {
         ("CPU".into(), "102°C".into(), Accent::Cpu(Some(102))),
         ("GPU".into(), "84°C".into(), Accent::Gpu(Some(84))),
         ("VPN".into(), "вкл".into(), Accent::Vpn(Some(true))),
-        ("26.12.2026".into(), "13:45".into(), Accent::Clock),
+        (String::new(), "RU".into(), Accent::Language),
     ];
     for &(width, height, dpi) in DISPLAYS {
         let bar_height = px(48, dpi);
@@ -46,7 +46,7 @@ fn taskbar_cards_fit_hd_through_uhd() {
                     !cards.is_empty(),
                     "{width}x{height} at {dpi} dpi, {room}px available"
                 );
-                assert!(cards.iter().any(|card| card.accent == Accent::Clock));
+                assert!(cards.iter().any(|card| card.accent == Accent::Language));
                 let mut end = 0;
                 for card in cards {
                     let b = card.bounds;
@@ -64,7 +64,11 @@ fn partial_temperature_paint_matches_a_full_frame() {
     unsafe fn render(row: &[Pill], area: RECT, style: Style, dpi: i32) -> Vec<u32> {
         let w = area.right - area.left;
         let h = area.bottom - area.top;
-        let mut info = strip_info(w);
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
         info.bmiHeader.biHeight = -h;
         let dc = CreateCompatibleDC(None);
         let mut data = std::ptr::null_mut();

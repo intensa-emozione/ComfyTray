@@ -1,5 +1,5 @@
 use super::*;
-use windows::Win32::System::{Com::*, SystemInformation::GetLocalTime};
+use windows::Win32::System::Com::*;
 
 pub const MIRROR_CLASS: PCWSTR = w!("ComfyTray.Secondary");
 pub const SENSORS_UPDATED: u32 = WM_APP + 2;
@@ -337,22 +337,7 @@ pub unsafe fn items() -> Vec<Item> {
         LANGUAGE.with(|l| l.borrow().1.clone()),
         Accent::Language,
     ));
-    let time = GetLocalTime();
-    let clock = format!("{:02}:{:02}", time.wHour, time.wMinute);
-    let date = format!("{:02}.{:02}.{:04}", time.wDay, time.wMonth, time.wYear);
-    items.push((date, clock, Accent::Clock));
     items
-}
-
-pub unsafe fn schedule_clock(hwnd: HWND) {
-    let time = GetLocalTime();
-    // Align updates to the minute independently of the sensor polling period.
-    SetTimer(
-        hwnd,
-        1,
-        60_000 - u32::from(time.wSecond) * 1000 - u32::from(time.wMilliseconds),
-        None,
-    );
 }
 
 #[cfg(test)]

@@ -444,7 +444,7 @@ impl Canvas {
         let p = d.screen.profile;
         for (n, &id) in p.order.iter().enumerate() {
             let i = n as i32;
-            let y = 140 + i * 36;
+            let y = 140 + i * 40;
             let on = p.cards & (1 << id) != 0;
             let last = on && (p.cards & d.available) == 1 << id;
             let cmd = if last { 0 } else { id as i32 + 1 };
@@ -467,7 +467,7 @@ impl Canvas {
             for (x, cmd, title) in [
                 (266, if i == 0 { 0 } else { 120 + i }, "⇈"),
                 (302, if i == 0 { 0 } else { 100 + i }, "↑"),
-                (338, if i == 9 { 0 } else { 110 + i }, "↓"),
+                (338, if n + 1 == ORDER.len() { 0 } else { 110 + i }, "↓"),
             ] {
                 if cmd == 0 {
                     self.buttons.push((self.area(x, y, 34, 33), 0));

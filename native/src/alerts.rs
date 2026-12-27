@@ -119,7 +119,7 @@ mod tests {
         assert!(active(Accent::Battery(low())));
         assert!(!active(Accent::Battery(low() + 1)));
         assert!(!active(Accent::Cpu(Some(5))));
-        assert!(!active(Accent::Clock));
+        assert!(!active(Accent::SavedBattery(1)));
     }
 
     #[test]

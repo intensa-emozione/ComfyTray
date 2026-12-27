@@ -6,7 +6,9 @@ pub(super) use visual::battery_polled;
 const KEY: PCWSTR = w!("Software\\ComfyTray");
 const VALUE: PCWSTR = w!("Cards");
 // Separate defaults for one screen, the main taskbar and additional taskbars.
-const MASK: u32 = 0x3ff;
+// Slot 6 is reserved in v1 exports. Never renumber mouse/keyboard/headset.
+const RETIRED: u8 = 6;
+const MASK: u32 = 0x3ff & !(1 << RETIRED);
 const DEFAULT: u32 = MASK | (0x387 << 10) | (MASK << 20);
 const LABELS: [&str; 10] = [
     "Другие устройства",
@@ -15,7 +17,7 @@ const LABELS: [&str; 10] = [
     "Интернет",
     "VPN",
     "Раскладка",
-    "Дата и время",
+    "", // reserved
     "Наушники",
     "Мышь",
     "Клавиатура",
@@ -55,7 +57,7 @@ pub const DESIGNS: [&str; 8] = [
     "Капсулы",
     "Метки",
 ];
-const ORDER: [u8; 10] = [7, 8, 9, 0, 1, 2, 3, 4, 5, 6];
+const ORDER: [u8; 9] = [7, 8, 9, 0, 1, 2, 3, 4, 5];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Style {
@@ -81,7 +83,7 @@ impl Default for Style {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Profile {
     cards: u32,
-    order: [u8; 10],
+    order: [u8; ORDER.len()],
     style: Style,
 }
 
@@ -106,9 +108,16 @@ impl Profile {
         let mut bytes = [0; 18];
         let s = self.style;
         bytes[0] = 1;
-        bytes[1..3].copy_from_slice(&(self.cards as u16).to_le_bytes());
+        // Preserve an old clock-only profile as hidden across exports.
+        let cards = if self.cards == 0 {
+            1 << RETIRED
+        } else {
+            self.cards
+        };
+        bytes[1..3].copy_from_slice(&(cards as u16).to_le_bytes());
         bytes[3..8].copy_from_slice(&[s.design, s.display, s.font as u8, s.opacity, s.palette]);
-        bytes[8..].copy_from_slice(&self.order);
+        bytes[8..17].copy_from_slice(&self.order);
+        bytes[17] = RETIRED;
         bytes
     }
 
@@ -124,12 +133,22 @@ impl Profile {
             return None;
         }
         let cards = u16::from_le_bytes([b[1], b[2]]) as u32;
-        let order = b[8..].try_into().ok()?;
-        if cards == 0 || cards > MASK || !ORDER.iter().all(|id| b[8..].contains(id)) {
+        if cards == 0
+            || cards > 0x3ff
+            || !b[8..].contains(&RETIRED)
+            || !ORDER.iter().all(|id| b[8..].contains(id))
+        {
             return None;
         }
+        let mut order = ORDER;
+        for (slot, id) in order
+            .iter_mut()
+            .zip(b[8..].iter().copied().filter(|id| *id != RETIRED))
+        {
+            *slot = id;
+        }
         Some(Self {
-            cards,
+            cards: cards & MASK,
             order,
             style: Style {
                 design: b[3],
@@ -144,11 +163,11 @@ impl Profile {
     fn apply(&mut self, cmd: i32) {
         match cmd {
             1..=10 => self.cards = change(self.cards, 0, cmd),
-            100..=129 => {
+            100..=129 if (cmd % 10) < ORDER.len() as i32 => {
                 let i = (cmd % 10) as usize;
                 match cmd / 10 {
                     10 => self.order.swap(i, i.saturating_sub(1)),
-                    11 => self.order.swap(i, (i + 1).min(9)),
+                    11 => self.order.swap(i, (i + 1).min(ORDER.len() - 1)),
                     _ => self.order[..=i].rotate_right(1),
                 }
             }
@@ -266,7 +285,6 @@ fn bit(accent: Accent) -> u32 {
         Accent::Internet(_) => 8,
         Accent::Vpn(_) => 16,
         Accent::Language => 32,
-        Accent::Clock => 64,
     }
 }
 
@@ -313,9 +331,9 @@ pub(super) fn filter_items(items: &mut Vec<Item>, primary: bool, bar: HWND) {
 }
 
 fn change(flags: u32, shift: usize, cmd: i32) -> u32 {
-    let mask = MASK << shift;
+    let mask = 0x3ff << shift;
     match cmd {
-        1..=10 => flags ^ ((1u32 << (cmd - 1)) << shift),
+        1..=10 if cmd != 7 => flags ^ ((1u32 << (cmd - 1)) << shift),
         11 => (flags & !mask) | (DEFAULT & mask),
         13 => flags ^ NO_TIPS,
         14 => flags ^ NO_ALERTS,
@@ -508,11 +526,11 @@ fn profile_changes_round_trip() {
     assert_eq!(p.order[0], ORDER[1]);
     p.apply(101);
     assert_eq!(p.order, ORDER);
-    for cmd in [1, 129, 203, 212, 226, 428, 603] {
+    for cmd in [1, 128, 203, 212, 226, 428, 603] {
         p.apply(cmd);
     }
-    assert_eq!(p.order[0], 6);
-    assert_eq!(&p.order[1..], &ORDER[..9]);
+    assert_eq!(p.order[0], 5);
+    assert_eq!(&p.order[1..], &ORDER[..8]);
     assert_eq!(p.cards, MASK ^ 1);
     assert_eq!(
         p.style,
@@ -525,6 +543,23 @@ fn profile_changes_round_trip() {
         }
     );
     assert_eq!(Profile::decode(&p.encode()), Some(p));
+}
+
+#[test]
+fn old_profiles_ignore_the_clock_without_reordering_other_cards() {
+    let mut bytes = Profile::inherited(DEFAULT, true, false).encode();
+    bytes[8..].copy_from_slice(&[5, 9, 6, 2, 3, 7, 0, 1, 4, 8]);
+    bytes[1] |= 64;
+    let mut p = Profile::decode(&bytes).unwrap();
+    assert_eq!(p.order, [5, 9, 2, 3, 7, 0, 1, 4, 8]);
+    assert_eq!(p.cards, MASK);
+    p.apply(118);
+    assert_eq!(p.order[8], 8);
+    assert_eq!(Profile::decode(&p.encode()), Some(p));
+    bytes[1..3].copy_from_slice(&64u16.to_le_bytes());
+    let hidden = Profile::decode(&bytes).unwrap();
+    assert_eq!(hidden.cards, 0);
+    assert_eq!(Profile::decode(&hidden.encode()), Some(hidden));
 }
 
 #[test]
@@ -582,7 +617,7 @@ fn global_flags_share_profile_invalidation() {
 #[test]
 fn menu_profiles_are_independent() {
     for shift in [0, 10, 20] {
-        for id in 1..=10 {
+        for id in (1..=10).filter(|&id| id != 7) {
             let flags = change(DEFAULT, shift, id);
             assert_eq!((flags ^ DEFAULT).count_ones(), 1);
             assert_eq!(change(flags, shift, 11), DEFAULT);
@@ -591,7 +626,7 @@ fn menu_profiles_are_independent() {
         }
     }
     assert_eq!(bit(Accent::Gpu(None)), 0);
-    assert_eq!(DEFAULT >> 10 & bit(Accent::Clock), 0);
+    assert_eq!(change(DEFAULT, 0, 7), DEFAULT);
     assert_eq!(change(DEFAULT, 10, 12), DEFAULT);
     assert_eq!(
         change(change(DEFAULT, 0, 13), 20, 14),

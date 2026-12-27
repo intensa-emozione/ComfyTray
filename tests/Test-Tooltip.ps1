@@ -71,8 +71,8 @@ try {
         $panel=[TipTest]::FindWindowEx($bar,$zero,"ComfyTray.$name",$zero)
         $r=[TipTest]::Bounds($panel)
         $screenBar=[TipTest]::Bounds($bar)
-        $cpu,$gpu,$net=if($name -eq 'Battery'){76,92,-1}elseif($Icons){34,43,55}else{46,56,66}
-        $spots=if($name -eq 'Battery') {8,50,$cpu,$gpu} elseif($Icons){5,23,$cpu,$gpu,$net,65,73,94} else {5,34,$cpu,$gpu,$net,73,79,94}
+        $cpu,$gpu,$net=if($name -eq 'Battery'){76,92,-1}elseif($Icons){44,58,72}else{51,61,73}
+        $spots=if($name -eq 'Battery') {8,50,$cpu,$gpu} elseif($Icons){6,19,31,$cpu,$gpu,$net,84,94} else {7,38,$cpu,$gpu,$net,85,95}
         if ($Steady) {$spots=$cpu,$gpu}
         if ($CpuOnly) {$spots=$cpu}
         if ($NetworkOnly) {$spots=$net}

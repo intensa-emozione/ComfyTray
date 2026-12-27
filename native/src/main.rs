@@ -216,7 +216,6 @@ enum Accent {
     Internet(Option<bool>),
     Vpn(Option<bool>),
     Language,
-    Clock,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -224,7 +223,6 @@ enum Group {
     Power,
     Sensors,
     Status,
-    Clock,
 }
 
 impl Accent {
@@ -233,7 +231,6 @@ impl Accent {
             Self::Battery(_) | Self::SavedBattery(_) => Group::Power,
             Self::Cpu(_) | Self::Gpu(_) => Group::Sensors,
             Self::Internet(_) | Self::Vpn(_) | Self::Language => Group::Status,
-            Self::Clock => Group::Clock,
         }
     }
 }
@@ -297,7 +294,6 @@ fn accent_color(accent: Accent) -> COLORREF {
         Accent::Internet(Some(false)) => red,
         Accent::Internet(Some(true)) | Accent::Vpn(Some(true)) => green,
         Accent::Language => rgb(202, 185, 232),
-        Accent::Clock => rgb(172, 201, 235),
         _ => rgb(245, 247, 251),
     }
 }
@@ -335,8 +331,6 @@ struct Widget {
     background: COLORREF,
     scale: i32,
     style: Style,
-    clock_mask: i32,
-    clock_strip: Vec<u32>,
     highlight: bool,
     animate: bool,
 }
@@ -489,20 +483,10 @@ unsafe fn refresh(hwnd: HWND, bar: HWND, primary: bool, readings: &[Item]) {
         hide(hwnd);
         return;
     }
-    let Some((content_end, mut tray_start, clock_left)) = space::edges(bar, panel, dpi) else {
+    let Some((content_end, tray_start)) = space::edges(bar, panel, dpi) else {
         hide(hwnd);
         return;
     };
-    // Never draw two clocks if a tray control prevents us from covering
-    // Explorer's clock. Use one UIA snapshot for placement and masking.
-    if !primary {
-        if clock_left.map_or(tray_start < panel.right, |x| x >= tray_start) {
-            entries.retain(|e| e.2 != Accent::Clock);
-        }
-        if !entries.iter().any(|e| e.2 == Accent::Clock) {
-            tray_start = tray_start.min(clock_left.unwrap_or(tray_start));
-        }
-    }
     let gap = group_gap(dpi);
     let (top, right, trailing) = if primary {
         let Some(notify) = FindWindowExW(bar, None, w!("TrayNotifyWnd"), None)
@@ -518,11 +502,6 @@ unsafe fn refresh(hwnd: HWND, bar: HWND, primary: bool, readings: &[Item]) {
     };
     let widget_h = (panel.bottom - top).max(1);
     let available = (right - trailing - content_end.max(panel.left) - px(8, dpi)).max(0);
-    let clock_mask = if !primary && entries.iter().any(|e| e.2 == Accent::Clock) {
-        clock_left.map_or_else(|| px(112, dpi), |edge| right - edge)
-    } else {
-        0
-    };
     if colors_fresh(hwnd) && GetParent(hwnd).ok() == Some(bar) {
         let actual = bounds(hwnd);
         let reused = Panel(hwnd).with(|cell| {
@@ -534,7 +513,6 @@ unsafe fn refresh(hwnd: HWND, bar: HWND, primary: bool, readings: &[Item]) {
                 || view.scale != dpi
                 || view.available != available
                 || view.style != style
-                || view.clock_mask != clock_mask
                 || view.labels.len() != entries.len()
                 || view.highlight
                     != (entries.iter().any(|e| alerts::active(e.2)) && settings::alerts_enabled())
@@ -563,24 +541,9 @@ unsafe fn refresh(hwnd: HWND, bar: HWND, primary: bool, readings: &[Item]) {
         hide(hwnd);
         return;
     }
-    // Every fallback that drops cards retains the clock when present.
-    debug_assert!(clock_mask == 0 || labels.iter().any(|p| p.accent == Accent::Clock));
-    let width = (x + trailing).max(clock_mask);
-    if width > available + trailing {
-        hide(hwnd);
-        return;
-    }
-    let left = right - width;
-    let mut labels = labels;
-    let offset = (width - x - trailing) / 2;
-    if offset > 0 {
-        for pill in &mut labels {
-            pill.bounds.left += offset;
-            pill.bounds.right += offset;
-        }
-    }
-    let desired = rect(left, top, right, panel.bottom);
-    let (background, clock_strip) = taskbar_colors(bar, desired, dpi, Panel(hwnd), clock_mask);
+    let width = x + trailing;
+    let desired = rect(right - width, top, right, panel.bottom);
+    let background = taskbar_color(bar, desired, dpi, Panel(hwnd));
     let highlight = labels.iter().any(|p| alerts::active(p.accent)) && settings::alerts_enabled();
     let new_view = Widget {
         bounds: desired,
@@ -589,8 +552,6 @@ unsafe fn refresh(hwnd: HWND, bar: HWND, primary: bool, readings: &[Item]) {
         background,
         scale: dpi,
         style,
-        clock_mask,
-        clock_strip,
         highlight,
         animate: highlight && preferences::waves(),
     };
@@ -691,31 +652,20 @@ unsafe fn styled_layout(
     let full_titles: Vec<_> = items.iter().map(|i| (i.2, i.0.clone())).collect();
     style.compact(&mut items);
     let mut row_style = style;
-    for level in 0..=8 {
+    for level in 0..=6 {
         match level {
             2 if style.display == 0 => Style {
                 display: 1,
                 ..style
             }
             .compact(&mut items),
-            3 | 4 if style.display == appearance::ICONS => {
-                let Some((date, _, _)) = items.iter_mut().find(|i| i.2 == Accent::Clock) else {
-                    continue;
-                };
-                if level == 3 {
-                    *date = date.chars().take(5).collect();
-                } else {
-                    date.clear();
-                }
-            }
-            3 | 4 => continue,
-            5 if style.display == 2 => continue,
-            5 if style.display == appearance::ICONS => {
+            3 if style.display == 2 => continue,
+            3 if style.display == appearance::ICONS => {
                 // Preserve all readings before dropping any cards.
                 row_style.display = 2;
                 row_style.compact(&mut items);
             }
-            5 => {
+            3 => {
                 for (title, _, accent) in &mut items {
                     if matches!(accent, Accent::Battery(_) | Accent::SavedBattery(_)) {
                         let suffix = &title[battery_base(title).len()..];
@@ -723,20 +673,17 @@ unsafe fn styled_layout(
                     }
                 }
             }
-            6 if row_style.display == 2 => continue,
+            4 if row_style.display == 2 => continue,
             // Try bare values before dropping batteries. Keep the compact
             // labels so the remaining sensors can get their names back.
-            6 => row_style.display = 2,
-            7 => {
+            4 => row_style.display = 2,
+            5 => {
                 items.retain(|v| v.2.group() != Group::Power);
                 if style.display < 2 {
                     row_style.display = style.display;
                 }
             }
-            8 => {
-                items.retain(|v| v.2.group() == Group::Clock);
-                row_style.display = 2;
-            }
+            6 => row_style.display = 2,
             _ => {}
         }
         if items.is_empty() {
@@ -793,7 +740,7 @@ unsafe fn measure_row(
             SelectObject(meter, fonts.title);
             (glyph, size.cx)
         });
-        let title = if style.display == 2 || (icon.is_some() && *accent != Accent::Clock) {
+        let title = if style.display == 2 || icon.is_some() {
             ""
         } else {
             title
@@ -805,6 +752,8 @@ unsafe fn measure_row(
             let reserve = match accent {
                 Accent::Battery(_) | Accent::SavedBattery(_) => "99%!",
                 Accent::Cpu(_) | Accent::Gpu(_) => "125°C",
+                // Keep the language icon steady across two-letter layouts.
+                Accent::Language => "MU",
                 _ => "",
             };
             if !reserve.is_empty() {
@@ -842,110 +791,16 @@ fn card_inset(height: i32, dpi: i32) -> i32 {
     ((height - px(30, dpi)) / 2).max(px(2, dpi)).min(height / 4)
 }
 
-fn strip_info(width: i32) -> BITMAPINFO {
-    let mut info = BITMAPINFO::default();
-    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-    info.bmiHeader.biWidth = width;
-    info.bmiHeader.biHeight = 1;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info
-}
-
-// DIB pixels use BGR byte order. Smooth the acrylic grain without losing
-// the horizontal gradient, and never punch holes through the native clock.
-fn smooth_strip(pixels: &mut [u32], key: COLORREF) {
-    let transparent = key.0.swap_bytes() >> 8;
-    for block in pixels.chunks_mut(5) {
-        let mut color = 0;
-        for shift in [0, 8, 16] {
-            let sum: u32 = block.iter().map(|p| (p >> shift) & 255u32).sum();
-            color |= ((sum + block.len() as u32 / 2) / block.len() as u32) << shift;
-        }
-        block.fill(if color == transparent {
-            color ^ 1
-        } else {
-            color
-        });
-    }
-}
-
-unsafe fn clock_background(dc: HDC, bar: HWND, dest: RECT, width: i32, key: COLORREF) -> Vec<u32> {
-    if width <= 0 {
-        return Vec::new();
-    }
-    // The bottom edge stays transparent in every design. Sample only this
-    // exposed row, never the existing mask, the date or the adjacent bell.
-    let x = dest.right - width;
-    let y = dest.bottom - 2;
-    if [x, dest.right - 1]
-        .iter()
-        .any(|&x| GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) != bar)
-    {
-        return Vec::new();
-    }
-    let mem = CreateCompatibleDC(dc);
-    if mem.is_invalid() {
-        return Vec::new();
-    }
-    let bitmap = CreateCompatibleBitmap(dc, width, 1);
-    let mut pixels = Vec::new();
-    if !bitmap.is_invalid() {
-        let old = SelectObject(mem, bitmap);
-        let copied = BitBlt(mem, 0, 0, width, 1, dc, x, y, SRCCOPY).is_ok();
-        SelectObject(mem, old);
-        if copied {
-            pixels.resize(width as usize, 0u32);
-            if GetDIBits(
-                dc,
-                bitmap,
-                0,
-                1,
-                Some(pixels.as_mut_ptr().cast()),
-                &mut strip_info(width),
-                DIB_RGB_COLORS,
-            ) == 1
-            {
-                smooth_strip(&mut pixels, key);
-            } else {
-                pixels.clear();
-            }
-        }
-        let _ = DeleteObject(bitmap);
-    }
-    let _ = DeleteDC(mem);
-    pixels
-}
-
-unsafe fn taskbar_colors(
-    bar: HWND,
-    dest: RECT,
-    dpi: i32,
-    panel: Panel,
-    width: i32,
-) -> (COLORREF, Vec<u32>) {
+unsafe fn taskbar_color(bar: HWND, dest: RECT, dpi: i32, panel: Panel) -> COLORREF {
     let (previous, same_position) = panel.with(|p| {
         let v = p.borrow();
-        let same = v.scale == dpi
-            && v.bounds.right == dest.right
-            && v.bounds.bottom == dest.bottom
-            && v.clock_mask == width;
+        let same = v.scale == dpi && v.bounds.right == dest.right && v.bounds.bottom == dest.bottom;
         let color = if v.scale == 0 {
             COLORREF(0x1c1c1c)
         } else {
             v.background
         };
-        (
-            (
-                color,
-                if same {
-                    v.clock_strip.clone()
-                } else {
-                    Vec::new()
-                },
-            ),
-            same,
-        )
+        (color, same)
     });
     // Reading the desktop forces a GPU synchronization. Temperatures change
     // frequently, whereas taskbar color is stable between theme changes.
@@ -958,26 +813,21 @@ unsafe fn taskbar_colors(
         y: dest.bottom - px(3, dpi),
     };
     let dc = GetDC(None);
-    let mut color = previous.0;
+    let mut color = previous;
     if GetAncestor(WindowFromPoint(point), GA_ROOT) == bar {
         let sample = GetPixel(dc, point.x, point.y);
         if sample.0 != u32::MAX {
             color = sample;
         }
     }
-    let strip = clock_background(dc, bar, dest, width, transparent_key(color));
     ReleaseDC(None, dc);
-    if width > 0 && strip.is_empty() {
-        COLORS.with(|c| c.borrow_mut().remove(&key));
-        return previous;
-    }
     COLORS.with(|c| c.borrow_mut().insert(key, Instant::now()));
-    (color, strip)
+    color
 }
 
 // GDI antialiases text and icons against the transparent color in the
 // borderless design. Use a near match to the taskbar, differing by one blue
-// level so the opaque mask over Explorer's clock stays visible.
+// level to distinguish the color key from opaque pixels.
 fn transparent_key(background: COLORREF) -> COLORREF {
     COLORREF(background.0 ^ 0x0001_0000)
 }
@@ -1426,7 +1276,7 @@ unsafe fn draw_pill(
     let title_color = mix_color(
         mix_color(foreground, background, 23),
         color,
-        if pill.accent == Accent::Clock || style.display == appearance::ICONS {
+        if style.display == appearance::ICONS {
             48
         } else {
             15
@@ -1498,33 +1348,6 @@ unsafe fn paint(hwnd: HWND, panel: Panel) {
         let _ = SetViewportOrgEx(mem, -dirty.left, -dirty.top, None);
         let background = CreateSolidBrush(transparent_key(view.background));
         FillRect(mem, &rect(0, 0, w, h), background);
-        // Keep Explorer's taskbar edges visible. Only mask the native clock
-        // behind our date and time, including text outside the rounded card.
-        if view.clock_mask > 0 && dirty.right > w - view.clock_mask {
-            let margin = px(3, view.scale).min(h / 8);
-            let width = view.clock_mask;
-            if view.clock_strip.len() != width as usize
-                || StretchDIBits(
-                    mem,
-                    w - width,
-                    margin,
-                    width,
-                    h - 2 * margin,
-                    0,
-                    0,
-                    width,
-                    1,
-                    Some(view.clock_strip.as_ptr().cast()),
-                    &strip_info(width),
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                ) <= 0
-            {
-                let mask = CreateSolidBrush(view.background);
-                FillRect(mem, &rect(w - width, margin, w, h - margin), mask);
-                let _ = DeleteObject(mask);
-            }
-        }
         draw_row(
             mem,
             &view.labels,
@@ -1549,23 +1372,13 @@ mod window_message_tests {
     use super::*;
 
     #[test]
-    fn transparent_pixels_blend_with_the_bar_but_never_match_the_clock_mask() {
+    fn transparent_key_stays_close_to_the_background() {
         for background in [rgb(0, 0, 0), rgb(28, 29, 32), rgb(255, 255, 255)] {
             let key = transparent_key(background);
             assert_ne!(key, background);
             assert_eq!(key.0 & 0xFFFF, background.0 & 0xFFFF);
             assert_eq!((key.0 >> 16).abs_diff(background.0 >> 16), 1);
         }
-    }
-
-    #[test]
-    fn clock_strip_tracks_local_color_without_transparent_pixels() {
-        let mut row = [0xff112233, 0x112234, 0x112232, 0x112233, 0x112233, 0x553320];
-        smooth_strip(&mut row, rgb(17, 34, 51));
-        assert_eq!(
-            row,
-            [0x112232, 0x112232, 0x112232, 0x112232, 0x112232, 0x553320]
-        );
     }
 
     #[test]
@@ -1766,10 +1579,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = KillTimer(hwnd, SHELL_TIMER);
                 refresh_shell_layout();
             }
-            WM_TIMER | WM_TIMECHANGE => {
-                mirror::schedule_clock(hwnd);
-                update_panels(true);
-            }
+            WM_TIMECHANGE => update_panels(true),
             m if m != 0 && m == TASKBAR_CREATED.with(|id| id.get()) => {
                 refresh_shell_layout();
             }
@@ -1974,7 +1784,6 @@ fn main() {
                 manual |= request;
             }
         });
-        mirror::schedule_clock(hwnd);
         SetTimer(hwnd, fullscreen::TIMER, fullscreen::INTERVAL_MS, None);
         mirror::watch(hwnd);
         let shell = RegisterWindowMessageW(w!("SHELLHOOK"));
@@ -2176,15 +1985,6 @@ mod tests {
     }
 
     #[test]
-    fn crowded_clock_can_fall_back_to_time_without_the_date() {
-        let items = vec![("26.12.2026".into(), "18:25".into(), Accent::Clock)];
-        let (cards, _) = unsafe { layout(items, 55, 48, 96) };
-        assert_eq!(cards.len(), 1);
-        assert!(cards[0].title.is_empty());
-        assert_eq!(cards[0].full_title, "26.12.2026");
-    }
-
-    #[test]
     fn narrow_layout_restores_after_buttons_close() {
         let items: Vec<_> = ["Наушники", "Мышь", "Клавиатура"]
             .into_iter()
@@ -2281,7 +2081,6 @@ mod tests {
                 ("Мышь".into(), "100%".into(), Accent::Battery(100)),
                 ("CPU".into(), "74°C".into(), Accent::Cpu(Some(74))),
                 (String::new(), "RU".into(), Accent::Language),
-                ("22.12.2026".into(), "18:01".into(), Accent::Clock),
             ];
             unsafe {
                 let (_, exact_width) = measure_row(
@@ -2294,7 +2093,7 @@ mod tests {
                 );
                 let (labels, width) = layout(items, exact_width, px(48, dpi), dpi);
                 assert_eq!(width, exact_width);
-                assert_eq!(labels.len(), 5);
+                assert_eq!(labels.len(), 4);
                 let dc = CreateCompatibleDC(None);
                 let regular = make_font(px(13, dpi), 400);
                 let bold = make_font(px(13, dpi), 600);
@@ -2317,7 +2116,7 @@ mod tests {
     }
 
     #[test]
-    fn groups_fit_and_status_changes_do_not_shift_the_clock() {
+    fn groups_fit_and_status_changes_keep_language_right_aligned() {
         for dpi in [96, 144, 168, 192] {
             let gap = px(4, dpi);
             let samples = |vpn: &str, lang: &str, online: bool| {
@@ -2338,7 +2137,6 @@ mod tests {
                     ),
                     ("VPN".into(), vpn.into(), Accent::Vpn(Some(vpn == "вкл"))),
                     (String::new(), lang.into(), Accent::Language),
-                    ("22.12.2026".into(), "02:26".into(), Accent::Clock),
                 ]
             };
             for room in [px(5, dpi), px(160, dpi), px(420, dpi), px(1100, dpi)] {
@@ -2351,16 +2149,20 @@ mod tests {
                     assert!(labels.is_empty() && other.is_empty());
                     continue;
                 }
-                assert_eq!(labels.last().unwrap().accent, Accent::Clock);
+                if labels.is_empty() {
+                    assert_eq!(width, 0);
+                    continue;
+                }
+                assert_eq!(labels.last().unwrap().accent, Accent::Language);
                 if room == px(1100, dpi) {
-                    assert_eq!(labels.len(), 8);
+                    assert_eq!(labels.len(), 7);
                     assert_eq!(
-                        labels[7].bounds.right - width,
-                        other[7].bounds.right - other_width
+                        labels[6].bounds.right - width,
+                        other[6].bounds.right - other_width
                     );
                     assert_eq!(
-                        labels[7].bounds.left - width,
-                        other[7].bounds.left - other_width
+                        labels[6].bounds.left - width,
+                        other[6].bounds.left - other_width
                     );
                     assert!(other_width > width);
                 }

@@ -18,7 +18,6 @@ enum Kind {
     Internet,
     Vpn,
     Language,
-    Clock,
 }
 
 impl From<Accent> for Kind {
@@ -30,7 +29,6 @@ impl From<Accent> for Kind {
             Accent::Internet(_) => Self::Internet,
             Accent::Vpn(_) => Self::Vpn,
             Accent::Language => Self::Language,
-            Accent::Clock => Self::Clock,
         }
     }
 }
@@ -238,28 +236,6 @@ fn describe(pill: &Pill, request: bool) -> String {
             }
         ),
         Accent::Language => format!("Раскладка · {}\nЯзык ввода активного окна", pill.value),
-        Accent::Clock => {
-            let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-            let days = [
-                "Воскресенье",
-                "Понедельник",
-                "Вторник",
-                "Среда",
-                "Четверг",
-                "Пятница",
-                "Суббота",
-            ];
-            format!(
-                "{} · {:02}.{:02}.{}\nМестное время  {:02}:{:02}:{:02}",
-                days[now.wDayOfWeek as usize],
-                now.wDay,
-                now.wMonth,
-                now.wYear,
-                now.wHour,
-                now.wMinute,
-                now.wSecond
-            )
-        }
     };
     if !more.is_empty() {
         text.push('\n');

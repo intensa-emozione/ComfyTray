@@ -152,9 +152,10 @@ if ($Designs) {
 }
 try {
     if (!$hadKey) {New-Item $key | Out-Null}
-    Check 0x4010040 $true $true
-    Check 0x4000000 $false $true
-    Check 0x0010040 $true $false
+    Check 0x4010040 $false $false # retired clock bits
+    Check 0x2008020 $true $true
+    Check 0x2000000 $false $true
+    Check 0x0008020 $true $false
     Check 0 $false $false
     Check 0x3fffffff $true $true
 } finally {
