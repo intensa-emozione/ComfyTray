@@ -60,12 +60,71 @@ fn secondary_edge(bar: RECT, tray: &[(String, RECT)], dpi: i32) -> i32 {
     }
 }
 
+// Keep the panel after the app buttons, before any isolated controls
+// docked next to the tray (widgets, overflow). UIA order is not visual order.
+fn free_span(mut occupied: Vec<(i32, i32)>, after_apps: i32, tray: i32) -> (i32, i32) {
+    let mut cursor = after_apps;
+    let mut best = (cursor, cursor);
+    occupied.sort_unstable();
+    for (left, right) in occupied {
+        if left >= tray {
+            break;
+        }
+        if left - cursor > best.1 - best.0 {
+            best = (cursor, left);
+        }
+        cursor = cursor.max(right);
+    }
+    if tray - cursor >= best.1 - best.0 || best.1 == best.0 {
+        (cursor, tray)
+    } else {
+        best
+    }
+}
+
 pub fn edges(bar: HWND, bounds: RECT, dpi: i32) -> Option<(i32, i32)> {
     LAST.lock()
         .ok()?
         .iter()
         .find(|s| s.bar == bar.0 as usize && s.bounds == bounds && s.dpi == dpi)
         .map(|s| s.edges)
+}
+
+// A hidden taskbar may have a two-pixel activation strip. Avoid UIA
+// queries until the bar is back on screen. Wake the existing worker on
+// reveal instead of waiting for its two-second idle scan.
+pub unsafe fn bar_visible(hwnd: HWND, bar: RECT, dpi: i32) -> bool {
+    use windows::Win32::Graphics::Gdi::*;
+    let h = bar.bottom - bar.top;
+    if h < crate::px(18, dpi) || bar.right - bar.left < h {
+        return false;
+    }
+    let mut monitor = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    GetMonitorInfoW(
+        MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+        &mut monitor,
+    )
+    .as_bool()
+        && bar.top >= monitor.rcMonitor.top
+        && bar.bottom <= monitor.rcMonitor.bottom
+        && bar.left >= monitor.rcMonitor.left
+        && bar.right <= monitor.rcMonitor.right
+}
+
+pub fn request_visible_scan() {
+    thread_local! {static LAST_WAKE:std::cell::Cell<Option<std::time::Instant>>=const{std::cell::Cell::new(None)};}
+    LAST_WAKE.with(|stamp| {
+        if stamp
+            .get()
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(750))
+        {
+            stamp.set(Some(std::time::Instant::now()));
+            rescan();
+        }
+    });
 }
 
 pub unsafe fn bars() -> Vec<(HWND, bool)> {
@@ -135,7 +194,8 @@ impl Scanner {
             &self.filter,
             &self.cache,
         )?;
-        let mut left = bar.left;
+        let mut after_apps = bar.left;
+        let mut other = Vec::new();
         let mut tray = Vec::new();
         for i in 0..buttons.Length()? {
             let item = buttons.GetElement(i)?;
@@ -151,18 +211,31 @@ impl Scanner {
                 continue;
             }
             if class.starts_with("SystemTray.") {
-                if !primary {
+                if primary {
+                    right = right.min(rect.left);
+                } else {
                     tray.push((class, rect));
                 }
             } else if !primary || rect.left < right {
-                // Includes Taskbar.TaskListButtonAutomationPeer, Start,
-                // search and overflow, even with centered alignment.
-                left = left.max(rect.right.min(bar.right));
+                let end = rect.right.min(bar.right);
+                if class.starts_with("Taskbar.TaskListButton") {
+                    after_apps = after_apps.max(end);
+                } else {
+                    other.push((rect.left, end));
+                }
             }
+        }
+        // Never place a panel before the Start button on a centered taskbar.
+        if after_apps == bar.left {
+            let Some(end) = other.iter().map(|r| r.1).max() else {
+                return Ok(None);
+            };
+            after_apps = end;
         }
         if !primary {
             right = secondary_edge(bar, &tray, dpi);
         }
+        let (left, right) = free_span(other, after_apps, right);
         // A full bar is a valid observation, distinct from a missing UI tree.
         Ok((left > bar.left).then_some(Span {
             bar: hwnd.0 as usize,
@@ -237,6 +310,12 @@ pub fn watch(controller: HWND, shell_events: bool) {
                     });
                     let mut complete = !active.is_empty();
                     for (bar, primary) in active {
+                        if crate::bounds(bar).is_none_or(|r| {
+                            !bar_visible(bar, r, GetDpiForWindow(bar).max(96) as i32)
+                        }) {
+                            cache.retain(|(s, _)| s.bar != bar.0 as usize);
+                            continue;
+                        }
                         let sample = scan.measure(bar, primary);
                         failed |= sample.is_err();
                         complete &= matches!(sample, Ok(Some(_)));
@@ -361,6 +440,23 @@ mod tests {
             crate::rect(4200, 1516, 4298, 1600),
         ));
         assert_eq!(secondary_edge(bar, &tray, 168), 4200);
+    }
+
+    #[test]
+    fn centered_left_and_split_controls_leave_only_free_space() {
+        assert_eq!(free_span(vec![(0, 50), (50, 120)], 400, 1200), (400, 1200));
+        assert_eq!(
+            free_span(vec![(1010, 1180), (0, 40), (500, 550)], 550, 1200),
+            (550, 1010)
+        );
+        assert_eq!(
+            free_span(vec![(-1300, -1240), (-170, -120)], -600, -120),
+            (-600, -170)
+        );
+        assert_eq!(
+            free_span(vec![(710, 760), (700, 730)], 700, 750),
+            (760, 750)
+        );
     }
 
     #[test]

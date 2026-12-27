@@ -424,7 +424,12 @@ unsafe fn show(
     accent: Accent,
     text: String,
 ) {
-    let bg = mix_color(background, text_color(background), 8);
+    let system = theme::current();
+    let bg = if system.contrast {
+        system.window
+    } else {
+        mix_color(background, text_color(background), 8)
+    };
     let mut color = Panel(panel).with(|v| v.borrow().style.accent(accent));
     if color == rgb(245, 247, 251) {
         color = text_color(bg);
@@ -432,6 +437,11 @@ unsafe fn show(
     if text_color(bg) == rgb(32, 38, 50) {
         color = mix_color(color, rgb(0, 0, 0), 55);
     }
+    let color = if system.contrast {
+        system.ink
+    } else {
+        theme::legible(color, bg, 4.5)
+    };
     let hwnd = WINDOW.with(Cell::get);
     if hwnd.is_invalid() {
         return;
@@ -614,7 +624,16 @@ unsafe fn paint_tip(hwnd: HWND) {
         let body = make_font(px(13, dpi), 400);
         let previous = SelectObject(mem, head);
         for (i, line) in text_rows(&c.text) {
-            SetTextColor(mem, if i == 0 { c.color } else { text_color(c.bg) });
+            SetTextColor(
+                mem,
+                if i == 0 {
+                    c.color
+                } else if theme::current().contrast {
+                    theme::current().ink
+                } else {
+                    theme::legible(text_color(c.bg), c.bg, 4.5)
+                },
+            );
             let top = px(10, dpi) + i as i32 * px(21, dpi);
             let row = rect(px(14, dpi), top, w - px(14, dpi), top + px(21, dpi));
             let mut units: Vec<_> = line.encode_utf16().collect();

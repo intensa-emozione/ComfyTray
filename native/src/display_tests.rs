@@ -60,8 +60,49 @@ fn taskbar_cards_fit_hd_through_uhd() {
 }
 
 #[test]
+fn tight_taskbars_preserve_peripheral_icons_before_other_icons() {
+    let values = vec![
+        ("Наушники".into(), "77%".into(), Accent::Battery(77)),
+        ("Мышь".into(), "64%".into(), Accent::Battery(64)),
+        ("Клавиатура".into(), "62%".into(), Accent::Battery(62)),
+        ("CPU".into(), "50°C".into(), Accent::Cpu(Some(50))),
+        ("GPU".into(), "43°C".into(), Accent::Gpu(Some(43))),
+        ("VPN".into(), "вкл".into(), Accent::Vpn(Some(true))),
+        (String::new(), "RU".into(), Accent::Language),
+    ];
+    let style = Style {
+        display: appearance::ICONS,
+        ..Style::default()
+    };
+    for dpi in [96, 168] {
+        let mut stages = [false; 2];
+        for room in (190..710).step_by(5) {
+            let (cards, width) =
+                unsafe { styled_layout(values.clone(), px(room, dpi), px(48, dpi), dpi, style) };
+            assert!(width <= px(room, dpi));
+            if cards.len() != values.len() {
+                continue;
+            }
+            for (i, card) in cards.iter().enumerate() {
+                assert_eq!(card.full_title, values[i].0);
+                assert!(card.bounds.right > card.bounds.left && card.bounds.right <= width);
+                if i > 0 {
+                    assert!(cards[i - 1].bounds.right <= card.bounds.left);
+                }
+            }
+            if cards[0].icon.is_some() && cards[6].icon.is_none() {
+                assert!(cards[..3].iter().all(|c| c.icon.is_some()));
+                assert_eq!(cards[3].icon.is_some(), cards[4].icon.is_some());
+                stages[cards[3].icon.is_some() as usize] = true;
+            }
+        }
+        assert_eq!(stages, [true; 2]);
+    }
+}
+
+#[test]
 fn partial_temperature_paint_matches_a_full_frame() {
-    unsafe fn render(row: &[Pill], area: RECT, style: Style, dpi: i32) -> Vec<u32> {
+    unsafe fn render(row: &[Pill], area: RECT, style: Style, dpi: i32, bg: COLORREF) -> Vec<u32> {
         let w = area.right - area.left;
         let h = area.bottom - area.top;
         let mut info = BITMAPINFO::default();
@@ -74,7 +115,6 @@ fn partial_temperature_paint_matches_a_full_frame() {
         let mut data = std::ptr::null_mut();
         let image = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut data, None, 0).unwrap();
         let old = SelectObject(dc, image);
-        let bg = rgb(32, 34, 41);
         let _ = SetViewportOrgEx(dc, -area.left, -area.top, None);
         let brush = CreateSolidBrush(transparent_key(bg));
         FillRect(dc, &area, brush);
@@ -88,37 +128,45 @@ fn partial_temperature_paint_matches_a_full_frame() {
         pixels
     }
     for dpi in [96, 168] {
-        for design in 0..settings::DESIGNS.len() as u8 {
-            let style = Style {
-                display: appearance::ICONS,
-                design,
-                ..Style::default()
-            };
-            let mut values = vec![
-                ("Мышь".into(), "51%".into(), Accent::Battery(51)),
-                ("CPU".into(), "49°C".into(), Accent::Cpu(Some(49))),
-                ("GPU".into(), "45°C".into(), Accent::Gpu(Some(45))),
-            ];
-            let h = px(48, dpi);
-            unsafe {
-                let (mut row, w) = styled_layout(values.clone(), px(600, dpi), h, dpi, style);
-                let area = rect(0, 0, w, h);
-                let mut pixels = render(&row, area, style, dpi);
-                values[1] = ("CPU".into(), "91°C".into(), Accent::Cpu(Some(91)));
-                let dirty = update_values(&mut row, &values).unwrap();
-                let patch = render(&row, dirty, style, dpi);
-                let stride = (dirty.right - dirty.left) as usize;
-                for (i, line) in patch.chunks_exact(stride).enumerate() {
-                    let start = ((dirty.top + i as i32) * w + dirty.left) as usize;
-                    pixels[start..start + stride].copy_from_slice(line);
+        for (bg, palette) in [
+            (rgb(32, 34, 41), 0),
+            (rgb(240, 243, 250), 1),
+            (rgb(127, 122, 118), 2),
+            (rgb(15, 102, 182), 3),
+        ] {
+            for design in 0..settings::DESIGNS.len() as u8 {
+                let style = Style {
+                    display: appearance::ICONS,
+                    design,
+                    palette,
+                    ..Style::default()
+                };
+                let mut values = vec![
+                    ("Мышь".into(), "51%".into(), Accent::Battery(51)),
+                    ("CPU".into(), "49°C".into(), Accent::Cpu(Some(49))),
+                    ("GPU".into(), "45°C".into(), Accent::Gpu(Some(45))),
+                ];
+                let h = px(48, dpi);
+                unsafe {
+                    let (mut row, w) = styled_layout(values.clone(), px(600, dpi), h, dpi, style);
+                    let area = rect(0, 0, w, h);
+                    let mut pixels = render(&row, area, style, dpi, bg);
+                    values[1] = ("CPU".into(), "91°C".into(), Accent::Cpu(Some(91)));
+                    let dirty = update_values(&mut row, &values).unwrap();
+                    let patch = render(&row, dirty, style, dpi, bg);
+                    let stride = (dirty.right - dirty.left) as usize;
+                    for (i, line) in patch.chunks_exact(stride).enumerate() {
+                        let start = ((dirty.top + i as i32) * w + dirty.left) as usize;
+                        pixels[start..start + stride].copy_from_slice(line);
+                    }
+                    let expected = render(&row, area, style, dpi, bg);
+                    let errors = pixels
+                        .iter()
+                        .zip(expected)
+                        .filter(|(a, b)| **a != *b)
+                        .count();
+                    assert_eq!(errors, 0, "design {design}, dpi {dpi}, palette {palette}");
                 }
-                let expected = render(&row, area, style, dpi);
-                let errors = pixels
-                    .iter()
-                    .zip(expected)
-                    .filter(|(a, b)| **a != *b)
-                    .count();
-                assert_eq!(errors, 0, "design {design}, dpi {dpi}");
             }
         }
     }

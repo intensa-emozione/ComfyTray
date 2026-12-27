@@ -619,7 +619,16 @@ unsafe fn paint(hwnd: HWND) {
         let old = SelectObject(mem, bitmap);
         let _ = SetViewportOrgEx(mem, -dirty.left, -dirty.top, None);
         SetBkMode(mem, TRANSPARENT);
-        let (bg, surface, ink, muted, accent) = if d.light {
+        let system = theme::current();
+        let (bg, surface, ink, muted, accent) = if system.contrast {
+            (
+                system.window,
+                system.window,
+                system.ink,
+                system.ink,
+                system.ink,
+            )
+        } else if d.light {
             (
                 rgb(242, 245, 249),
                 rgb(255, 255, 255),
@@ -897,9 +906,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_ACTIVATE if wp.0 as u16 == 0 && !BUSY.with(Cell::get) => {
             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
         }
-        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_THEMECHANGED | WM_SETTINGCHANGE
-            if !BUSY.with(Cell::get) =>
-        {
+        WM_THEMECHANGED | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE if !BUSY.with(Cell::get) => {
+            theme::refresh();
+            let light = light_theme();
+            edit(|d| d.light = light);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED if !BUSY.with(Cell::get) => {
             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
         }
         WM_MOUSEMOVE | WM_MOUSELEAVE => {

@@ -16,7 +16,7 @@ pub unsafe fn attach(hwnd: HWND, bar: HWND) -> bool {
         return true;
     }
     // Explorer can leave an orphan with WS_CHILD after a shell restart.
-    // Restore a usable popup until the next successful attachment.
+    // Revert to a hidden popup until the next successful attachment.
     let fallback = if GetParent(hwnd).is_err() {
         (style & !WS_CHILD.0) | WS_POPUP.0
     } else {
@@ -30,16 +30,19 @@ pub unsafe fn ensure(hwnd: HWND, bar: HWND) {
     if !IsWindowVisible(hwnd).as_bool() {
         return;
     }
-    let child = GetParent(hwnd).ok() == Some(bar);
+    if GetParent(hwnd).ok() != Some(bar) {
+        hide(hwnd);
+        return;
+    }
     let mut current = hwnd;
     for _ in 0..256 {
         let Ok(above) = GetWindow(current, GW_HWNDPREV) else {
             break;
         };
-        if (child && IsWindowVisible(above).as_bool()) || above == bar {
+        if IsWindowVisible(above).as_bool() {
             let _ = SetWindowPos(
                 hwnd,
-                if child { HWND_TOP } else { HWND_TOPMOST },
+                HWND_TOP,
                 0,
                 0,
                 0,

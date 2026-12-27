@@ -13,6 +13,7 @@ pub fn should_refresh_hidden(is_visible: bool, covered: bool) -> bool {
 
 struct Search {
     screen: RECT,
+    work: RECT,
     covers: Option<bool>,
 }
 
@@ -46,6 +47,7 @@ pub unsafe fn coverage(monitors: impl IntoIterator<Item = HMONITOR>) -> impl Ite
             let valid = !monitor.is_invalid() && GetMonitorInfoW(monitor, &mut info).as_bool();
             Search {
                 screen: info.rcMonitor,
+                work: info.rcWork,
                 covers: (!valid).then_some(false),
             }
         })
@@ -62,7 +64,13 @@ unsafe extern "system" fn inspect(hwnd: HWND, param: LPARAM) -> BOOL {
         return TRUE;
     }
     let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-    if ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 {
+    // Transparent click-through desktop layers, capture outlines and
+    // notifications must not hide a taskbar or obscure a fullscreen window
+    // in the z-order search. A focused tool window can be a video player.
+    if ex & WS_EX_NOACTIVATE.0 != 0
+        || ex & WS_EX_TOOLWINDOW.0 != 0 && hwnd != GetForegroundWindow()
+        || ex & WS_EX_LAYERED.0 != 0 && ex & WS_EX_TRANSPARENT.0 != 0
+    {
         return TRUE;
     }
     let screens = &mut *(param.0 as *mut Vec<Search>);
@@ -71,6 +79,16 @@ unsafe extern "system" fn inspect(hwnd: HWND, param: LPARAM) -> BOOL {
     // Reject windows that miss every center before querying the compositor.
     if GetWindowRect(hwnd, &mut area).is_err() || !screens.iter().any(|s| s.at_center(area)) {
         return TRUE;
+    }
+    if ex & WS_EX_LAYERED.0 != 0 {
+        let mut alpha = 255;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+        if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+            && flags.contains(LWA_ALPHA)
+            && alpha == 0
+        {
+            return TRUE;
+        }
     }
     let mut class = [0u16; 64];
     let len = GetClassNameW(hwnd, &mut class) as usize;
@@ -96,7 +114,8 @@ unsafe extern "system" fn inspect(hwnd: HWND, param: LPARAM) -> BOOL {
         return TRUE;
     }
     let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-    let framed_maximized = style & WS_CAPTION.0 == WS_CAPTION.0 && IsZoomed(hwnd).as_bool();
+    let zoomed = IsZoomed(hwnd).as_bool();
+    let framed_maximized = style & WS_CAPTION.0 == WS_CAPTION.0 && zoomed;
     // Only a possible fullscreen window or a center in the invisible
     // resize border needs exact frame bounds.
     if screens.iter().any(|s| {
@@ -122,7 +141,9 @@ unsafe extern "system" fn inspect(hwnd: HWND, param: LPARAM) -> BOOL {
         }
     }
     for s in screens.iter_mut().filter(|s| s.at_center(area)) {
-        s.covers = Some(!framed_maximized && s.fits(area));
+        // Maximized frameless windows also occupy the full work area
+        // when auto-hide is on. Let Explorer reveal its own child normally.
+        s.covers = Some(!framed_maximized && !(zoomed && s.work == s.screen) && s.fits(area));
     }
     BOOL::from(screens.iter().any(|s| s.covers.is_none()))
 }
@@ -135,6 +156,7 @@ mod tests {
     fn negative_origin_and_adjacent_windows_are_independent() {
         let mut search = Search {
             screen: rect(-1920, -180, 0, 900),
+            work: rect(-1920, -180, 0, 855),
             covers: None,
         };
         assert!(!search.at_center(rect(0, 0, 1920, 1080)));

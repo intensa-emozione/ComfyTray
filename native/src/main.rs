@@ -15,6 +15,7 @@ mod poll;
 mod preferences;
 mod probe;
 mod settings;
+mod theme;
 mod tooltip;
 use settings::{filter_items, Style};
 mod space;
@@ -47,6 +48,7 @@ const BATTERY_UPDATED: u32 = WM_APP + 1;
 const DEVICE_TIMER: usize = 103;
 const WAVE_TIMER: usize = 104;
 const SHELL_TIMER: usize = 105;
+const COLOR_TIMER: usize = 106;
 const FRAME_MS: u32 = 66;
 static BATTERY_WAKE: std::sync::OnceLock<std::sync::mpsc::Sender<bool>> =
     std::sync::OnceLock::new();
@@ -313,10 +315,7 @@ fn mix_color(background: COLORREF, foreground: COLORREF, amount: u32) -> COLORRE
 }
 
 fn text_color(background: COLORREF) -> COLORREF {
-    let red = background.0 & 0xff;
-    let green = (background.0 >> 8) & 0xff;
-    let blue = (background.0 >> 16) & 0xff;
-    if 299 * red + 587 * green + 114 * blue >= 128_000 {
+    if theme::light_surface(background) {
         rgb(32, 38, 50)
     } else {
         rgb(245, 247, 251)
@@ -331,6 +330,7 @@ struct Widget {
     background: COLORREF,
     scale: i32,
     style: Style,
+    contrast_ink: Option<COLORREF>,
     highlight: bool,
     animate: bool,
 }
@@ -343,7 +343,7 @@ thread_local! {
     static OWNER: std::cell::Cell<HWND> = std::cell::Cell::new(HWND::default());
     static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static SHELL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static COLORS: RefCell<std::collections::HashMap<usize, Instant>> = RefCell::new(Default::default());
+    static COLORS: RefCell<std::collections::HashMap<usize, (Instant,COLORREF)>> = RefCell::new(Default::default());
 }
 
 impl Panel {
@@ -389,8 +389,11 @@ unsafe fn bounds(hwnd: HWND) -> Option<RECT> {
     }
 }
 unsafe fn hide(hwnd: HWND) {
-    if IsWindowVisible(hwnd).as_bool() {
+    // The parent can be hidden already. Check our own visibility flag so
+    // Explorer showing itself later cannot resurrect a stale frame.
+    if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 {
         let _ = KillTimer(hwnd, WAVE_TIMER);
+        COLORS.with(|c| c.borrow_mut().remove(&(hwnd.0 as usize)));
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
 }
@@ -439,32 +442,22 @@ fn update_values(labels: &mut [Pill], entries: &[Item]) -> Option<RECT> {
     dirty
 }
 
-fn colors_fresh(hwnd: HWND) -> bool {
+fn cached_color(hwnd: HWND) -> Option<COLORREF> {
     COLORS.with(|c| {
         c.borrow()
             .get(&(hwnd.0 as usize))
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+            .filter(|(t, _)| t.elapsed() < Duration::from_secs(10))
+            .map(|(_, color)| *color)
     })
 }
 
-unsafe fn refresh(hwnd: HWND, bar: HWND, primary: bool, readings: &[Item]) {
+unsafe fn refresh(hwnd: HWND, bar: HWND, primary: bool, readings: &mut Option<Vec<Item>>) {
     let Some(panel) = bounds(bar) else {
         hide(hwnd);
         return;
     };
-    let mut monitor = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    if !GetMonitorInfoW(
-        MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST),
-        &mut monitor,
-    )
-    .as_bool()
-        || panel.bottom > monitor.rcMonitor.bottom
-        || panel.top < monitor.rcMonitor.top
-        || panel.right - panel.left < panel.bottom - panel.top
-    {
+    let dpi = GetDpiForWindow(bar).max(96) as i32;
+    if !space::bar_visible(bar, panel, dpi) {
         hide(hwnd);
         return;
     }
@@ -475,15 +468,8 @@ unsafe fn refresh(hwnd: HWND, bar: HWND, primary: bool, readings: &[Item]) {
         hide(hwnd);
         return;
     }
-    let dpi = GetDpiForWindow(bar).max(96) as i32;
-    let mut entries = readings.to_vec();
-    filter_items(&mut entries, primary, bar);
-    let style = settings::style(bar);
-    if entries.is_empty() {
-        hide(hwnd);
-        return;
-    }
     let Some((content_end, tray_start)) = space::edges(bar, panel, dpi) else {
+        space::request_visible_scan();
         hide(hwnd);
         return;
     };
@@ -501,22 +487,44 @@ unsafe fn refresh(hwnd: HWND, bar: HWND, primary: bool, readings: &[Item]) {
         (panel.top, panel.right.min(tray_start), gap)
     };
     let widget_h = (panel.bottom - top).max(1);
-    let available = (right - trailing - content_end.max(panel.left) - px(8, dpi)).max(0);
-    if colors_fresh(hwnd) && GetParent(hwnd).ok() == Some(bar) {
+    let available = right - trailing - content_end.max(panel.left) - px(8, dpi);
+    if available <= 0 {
+        hide(hwnd);
+        return;
+    }
+    // Hidden and completely occupied bars need no sensor snapshot or layout.
+    let mut entries = readings.get_or_insert_with(|| mirror::items()).clone();
+    filter_items(&mut entries, primary, bar);
+    if entries.is_empty() {
+        hide(hwnd);
+        return;
+    }
+    let theme = theme::current();
+    let contrast_ink = theme.contrast.then_some(theme.ink);
+    let style = theme.panel(settings::style(bar));
+    let waves = !theme.contrast && preferences::waves();
+    if GetParent(hwnd).ok() == Some(bar) {
         let actual = bounds(hwnd);
+        // Sampling the background must not force a full layout on idle
+        // panels. Never call USER32 while a view is mutably borrowed.
+        let sample = actual
+            .filter(|r| r.top == top && r.bottom == panel.bottom && r.right == right)
+            .map(|area| taskbar_color(bar, area, dpi, Panel(hwnd)));
         let reused = Panel(hwnd).with(|cell| {
             let mut view = cell.borrow_mut();
             if actual != Some(view.bounds)
+                || sample.is_some_and(|bg| bg != view.background)
                 || view.bounds.top != top
                 || view.bounds.bottom != panel.bottom
                 || view.bounds.right != right
                 || view.scale != dpi
                 || view.available != available
                 || view.style != style
+                || view.contrast_ink != contrast_ink
                 || view.labels.len() != entries.len()
                 || view.highlight
                     != (entries.iter().any(|e| alerts::active(e.2)) && settings::alerts_enabled())
-                || view.animate != (view.highlight && preferences::waves())
+                || view.animate != (view.highlight && waves)
                 || !view
                     .labels
                     .iter()
@@ -552,8 +560,9 @@ unsafe fn refresh(hwnd: HWND, bar: HWND, primary: bool, readings: &[Item]) {
         background,
         scale: dpi,
         style,
+        contrast_ink,
         highlight,
-        animate: highlight && preferences::waves(),
+        animate: highlight && waves,
     };
     present(hwnd, bar, new_view, Panel(hwnd));
 }
@@ -644,13 +653,19 @@ unsafe fn styled_layout(
     dpi: i32,
     style: Style,
 ) -> (Vec<Pill>, i32) {
-    if available <= 0 || items.is_empty() {
+    if available <= 0 || h <= 0 || dpi <= 0 || items.is_empty() {
         return (Vec::new(), 0);
     }
     // Keep the font size and every reading as long as possible. On an
     // extremely crowded secondary taskbar drop duplicated batteries first.
     let full_titles: Vec<_> = items.iter().map(|i| (i.2, i.0.clone())).collect();
     style.compact(&mut items);
+    // Fit attempts differ in padding, captions and the presence of icons.
+    // Font sizes and DPI are identical, even in the tightest layout.
+    let meter = RowMeter::new(style, h, dpi);
+    if meter.dc.is_invalid() {
+        return (Vec::new(), 0);
+    }
     let mut row_style = style;
     for level in 0..=6 {
         match level {
@@ -659,6 +674,7 @@ unsafe fn styled_layout(
                 ..style
             }
             .compact(&mut items),
+            2 if style.display != appearance::ICONS => continue,
             3 if style.display == 2 => continue,
             3 if style.display == appearance::ICONS => {
                 // Preserve all readings before dropping any cards.
@@ -683,6 +699,7 @@ unsafe fn styled_layout(
                     row_style.display = style.display;
                 }
             }
+            6 if row_style.display == 2 => continue,
             6 => row_style.display = 2,
             _ => {}
         }
@@ -694,10 +711,20 @@ unsafe fn styled_layout(
             1 => px(4, dpi),
             _ => px(3, dpi),
         };
-        let (mut labels, mut width) = measure_row(&items, h, dpi, pad, row_style, true);
+        let (mut labels, mut width) = meter.measure(&items, pad, row_style, true);
         if width > available {
             // Keep the original compact layout on crowded taskbars.
-            (labels, width) = measure_row(&items, h, dpi, pad, row_style, false);
+            (labels, width) = meter.measure(&items, pad, row_style, false);
+        }
+        if level == 2 && style.display == appearance::ICONS && width > available {
+            // Keep the device icons as long as possible: three anonymous
+            // percentages are much harder to distinguish than RU or VPN.
+            for group in [Group::Status, Group::Sensors] {
+                width -= remove_icons(&mut labels, group, dpi);
+                if width <= available {
+                    break;
+                }
+            }
         }
         if width <= available {
             let mut names = full_titles.into_iter();
@@ -712,79 +739,123 @@ unsafe fn styled_layout(
     (Vec::new(), 0)
 }
 
-unsafe fn measure_row(
-    items: &[Item],
-    h: i32,
-    dpi: i32,
-    outer: i32,
-    style: Style,
-    reserve_value_width: bool,
-) -> (Vec<Pill>, i32) {
-    let gap = group_gap(dpi);
-    // Two neighbouring entries each contribute half of the visual gap.
-    // Add the missing half at each outer edge of every rounded group.
-    let meter = CreateCompatibleDC(None);
-    let inset = card_inset(h, dpi);
-    let fonts = RowFonts::new(style, h - 2 * inset, dpi);
-    let old = SelectObject(meter, fonts.title);
-    let mut x = outer;
-    let mut last = None;
-    let mut labels = Vec::with_capacity(items.len());
-    // Measure the actual strings in the same fonts used for painting.
-    for (title, value, accent) in items {
-        let icon = fonts.icon.map(|font| {
-            SelectObject(meter, font);
-            let glyph = appearance::icon(title, *accent);
-            let mut size = SIZE::default();
-            let _ = GetTextExtentPoint32W(meter, &[glyph as u16], &mut size);
-            SelectObject(meter, fonts.title);
-            (glyph, size.cx)
-        });
-        let title = if style.display == 2 || icon.is_some() {
-            ""
-        } else {
-            title
-        };
-        let label = measure_text(meter, title) + label_gap(title, dpi);
-        SelectObject(meter, fonts.value);
-        let mut value_width = measure_text(meter, value);
-        if reserve_value_width {
-            let reserve = match accent {
-                Accent::Battery(_) | Accent::SavedBattery(_) => "99%!",
-                Accent::Cpu(_) | Accent::Gpu(_) => "125°C",
-                // Keep the language icon steady across two-letter layouts.
-                Accent::Language => "MU",
-                _ => "",
-            };
-            if !reserve.is_empty() {
-                value_width = value_width.max(measure_text(meter, reserve));
-                if matches!(accent, Accent::Battery(_) | Accent::SavedBattery(_)) {
-                    value_width = value_width.max(measure_text(meter, "100%"));
-                }
+fn remove_icons(labels: &mut [Pill], group: Group, dpi: i32) -> i32 {
+    let mut shift = 0;
+    for label in labels {
+        label.bounds.left -= shift;
+        if label.accent.group() == group {
+            if let Some((_, w)) = label.icon.take() {
+                shift += w + content_gap(dpi);
             }
         }
-        SelectObject(meter, fonts.title);
-        let width = icon.map_or(0, |(_, w)| w + content_gap(dpi)) + label + value_width + 2 * outer;
-        let accent = *accent;
-        if last.is_some_and(|previous| !style.joined(previous, accent)) {
-            x += gap + 2 * outer;
-        }
-        last = Some(accent);
-        let right = x + width;
-        labels.push(Pill {
-            icon,
-            full_title: String::new(),
-            pad: outer,
-            title: title.to_owned(),
-            value: value.clone(),
-            accent,
-            bounds: rect(x, inset, right, h - inset),
-        });
-        x = right;
+        label.bounds.right -= shift;
     }
-    SelectObject(meter, old);
-    let _ = DeleteDC(meter);
-    (labels, x + outer)
+    shift
+}
+
+struct RowMeter {
+    dc: HDC,
+    fonts: RowFonts,
+    h: i32,
+    dpi: i32,
+    inset: i32,
+}
+
+impl Drop for RowMeter {
+    fn drop(&mut self) {
+        if !self.dc.is_invalid() {
+            unsafe {
+                let _ = DeleteDC(self.dc);
+            }
+        }
+    }
+}
+
+impl RowMeter {
+    unsafe fn new(style: Style, h: i32, dpi: i32) -> Self {
+        let inset = card_inset(h, dpi);
+        Self {
+            dc: CreateCompatibleDC(None),
+            fonts: RowFonts::new(style, h - 2 * inset, dpi),
+            h,
+            dpi,
+            inset,
+        }
+    }
+    unsafe fn measure(
+        &self,
+        items: &[Item],
+        outer: i32,
+        style: Style,
+        reserve_value_width: bool,
+    ) -> (Vec<Pill>, i32) {
+        let (meter, fonts, h, dpi, inset) = (self.dc, &self.fonts, self.h, self.dpi, self.inset);
+        let gap = group_gap(dpi);
+        // Two neighbouring entries each contribute half of the visual gap.
+        // Add the missing half at each outer edge of every rounded group.
+        let old = SelectObject(meter, fonts.title);
+        let mut x = outer;
+        let mut last = None;
+        let mut labels = Vec::with_capacity(items.len());
+        // Measure the actual strings in the same fonts used for painting.
+        for (title, value, accent) in items {
+            let icon = fonts
+                .icon
+                .filter(|_| style.display == appearance::ICONS)
+                .map(|font| {
+                    SelectObject(meter, font);
+                    let glyph = appearance::icon(title, *accent);
+                    let mut size = SIZE::default();
+                    let _ = GetTextExtentPoint32W(meter, &[glyph as u16], &mut size);
+                    SelectObject(meter, fonts.title);
+                    (glyph, size.cx)
+                });
+            let title = if style.display == 2 || icon.is_some() {
+                ""
+            } else {
+                title
+            };
+            let label = measure_text(meter, title) + label_gap(title, dpi);
+            SelectObject(meter, fonts.value);
+            let mut value_width = measure_text(meter, value);
+            if reserve_value_width {
+                let reserve = match accent {
+                    Accent::Battery(_) | Accent::SavedBattery(_) => "99%!",
+                    Accent::Cpu(_) | Accent::Gpu(_) => "125°C",
+                    // Keep the language icon steady across two-letter layouts.
+                    Accent::Language => "MU",
+                    _ => "",
+                };
+                if !reserve.is_empty() {
+                    value_width = value_width.max(measure_text(meter, reserve));
+                    if matches!(accent, Accent::Battery(_) | Accent::SavedBattery(_)) {
+                        value_width = value_width.max(measure_text(meter, "100%"));
+                    }
+                }
+            }
+            SelectObject(meter, fonts.title);
+            let width =
+                icon.map_or(0, |(_, w)| w + content_gap(dpi)) + label + value_width + 2 * outer;
+            let accent = *accent;
+            if last.is_some_and(|previous| !style.joined(previous, accent)) {
+                x += gap + 2 * outer;
+            }
+            last = Some(accent);
+            let right = x + width;
+            labels.push(Pill {
+                icon,
+                full_title: String::new(),
+                pad: outer,
+                title: title.to_owned(),
+                value: value.clone(),
+                accent,
+                bounds: rect(x, inset, right, h - inset),
+            });
+            x = right;
+        }
+        SelectObject(meter, old);
+        (labels, x + outer)
+    }
 }
 
 fn card_inset(height: i32, dpi: i32) -> i32 {
@@ -792,36 +863,46 @@ fn card_inset(height: i32, dpi: i32) -> i32 {
 }
 
 unsafe fn taskbar_color(bar: HWND, dest: RECT, dpi: i32, panel: Panel) -> COLORREF {
+    let theme = theme::current();
     let (previous, same_position) = panel.with(|p| {
         let v = p.borrow();
-        let same = v.scale == dpi && v.bounds.right == dest.right && v.bounds.bottom == dest.bottom;
-        let color = if v.scale == 0 {
-            COLORREF(0x1c1c1c)
-        } else {
-            v.background
-        };
-        (color, same)
+        let same = v.scale == dpi
+            && v.bounds.right == dest.right
+            && v.bounds.bottom == dest.bottom
+            && v.bounds.top == dest.top
+            && v.bounds.left.abs_diff(dest.left) <= px(24, dpi) as u32;
+        (if same { v.background } else { theme.fallback() }, same)
     });
     // Reading the desktop forces a GPU synchronization. Temperatures change
     // frequently, whereas taskbar color is stable between theme changes.
     let key = panel.0 .0 as usize;
-    if same_position && colors_fresh(panel.0) {
-        return previous;
-    }
-    let point = POINT {
-        x: dest.left - px(8, dpi),
-        y: dest.bottom - px(3, dpi),
-    };
-    let dc = GetDC(None);
-    let mut color = previous;
-    if GetAncestor(WindowFromPoint(point), GA_ROOT) == bar {
-        let sample = GetPixel(dc, point.x, point.y);
-        if sample.0 != u32::MAX {
-            color = sample;
+    if same_position {
+        if let Some(color) = cached_color(panel.0) {
+            return color;
         }
     }
-    ReleaseDC(None, dc);
-    COLORS.with(|c| c.borrow_mut().insert(key, Instant::now()));
+    // Sample the empty margin *inside* the panel, away from Explorer
+    // buttons, the active-window underline and the inter-monitor seam.
+    // On a transition the screen DC may still contain the previous frame.
+    let inset = card_inset(dest.bottom - dest.top, dpi);
+    let point = POINT {
+        x: dest.left + (dest.right - dest.left) / 2,
+        y: dest.top + px(3, dpi).min(inset - 1).max(0),
+    };
+    let mut color = previous;
+    if theme.contrast {
+        color = theme.window;
+    } else if GetAncestor(WindowFromPoint(point), GA_ROOT) == bar {
+        let dc = GetDC(None);
+        if !dc.is_invalid() {
+            let sample = GetPixel(dc, point.x, point.y);
+            ReleaseDC(None, dc);
+            if sample.0 != u32::MAX {
+                color = sample;
+            }
+        }
+    }
+    COLORS.with(|c| c.borrow_mut().insert(key, (Instant::now(), color)));
     color
 }
 
@@ -836,12 +917,13 @@ unsafe fn present(hwnd: HWND, bar: HWND, new_view: Widget, panel: Panel) {
     let desired = new_view.bounds;
     let key = transparent_key(new_view.background);
     let animate = new_view.animate;
+    let alpha = new_view.style.opacity;
     let (moved, changed, rekey, was_animating) = panel.with(|view| {
         let mut v = view.borrow_mut();
         let result = (
             v.bounds != desired,
             *v != new_view,
-            v.scale == 0 || v.background != new_view.background,
+            v.scale == 0 || v.background != new_view.background || v.style.opacity != alpha,
             v.animate,
         );
         if result.1 {
@@ -850,37 +932,51 @@ unsafe fn present(hwnd: HWND, bar: HWND, new_view: Widget, panel: Panel) {
         result
     });
     let rebind = GetParent(hwnd).ok() != Some(bar);
-    let child = order::attach(hwnd, bar);
-    if rekey || (child && rebind) {
-        let _ = SetLayeredWindowAttributes(hwnd, key, 255, LWA_COLORKEY);
+    if !order::attach(hwnd, bar) {
+        // Never float a fallback popup over the user's application while
+        // Explorer is rebuilding its taskbar. The next update will retry.
+        hide(hwnd);
+        return;
     }
     let showing = !IsWindowVisible(hwnd).as_bool();
+    if rekey || rebind || showing {
+        if SetLayeredWindowAttributes(hwnd, key, alpha, LWA_COLORKEY | LWA_ALPHA).is_err() {
+            hide(hwnd);
+            return;
+        }
+    }
     if animate && (showing || !was_animating) {
         SetTimer(hwnd, WAVE_TIMER, FRAME_MS, None);
     } else if was_animating && !animate {
         let _ = KillTimer(hwnd, WAVE_TIMER);
     }
-    if moved || showing || (child && rebind) || bounds(hwnd) != Some(desired) {
+    if moved || showing || rebind || bounds(hwnd) != Some(desired) {
         let mut origin = POINT {
             x: desired.left,
             y: desired.top,
         };
-        if child {
-            let _ = ScreenToClient(bar, &mut origin);
+        if !ScreenToClient(bar, &mut origin).as_bool() {
+            hide(hwnd);
+            return;
         }
-        let _ = SetWindowPos(
+        if SetWindowPos(
             hwnd,
-            if child { HWND_TOP } else { HWND_TOPMOST },
+            HWND_TOP,
             origin.x,
             origin.y,
             desired.right - desired.left,
             desired.bottom - desired.top,
             SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
-        );
+        )
+        .is_err()
+        {
+            hide(hwnd);
+            return;
+        }
     } else {
         order::ensure(hwnd, bar);
     }
-    if changed || showing {
+    if changed || showing || rebind {
         let _ = InvalidateRect(hwnd, None, false);
         let _ = UpdateWindow(hwnd);
     }
@@ -982,10 +1078,12 @@ unsafe fn draw_group(
         return;
     }
     let foreground = text_color(background);
+    let mut surface = background;
     if !matches!(style.design, 2 | 5) {
         let tint = style.accent(pills[0].accent);
-        let surface = style.blend(
+        surface = style.blend(
             match style.design {
+                _ if theme::current().contrast => background,
                 1 => mix_color(background, tint, 12),
                 3 => mix_color(background, foreground, 9),
                 4 => background,
@@ -1052,7 +1150,16 @@ unsafe fn draw_group(
         }
         let warn = wave.filter(|_| alerts::active(pill.accent));
         if let Some(t) = warn {
-            alerts::paint(dc, pill, background, dpi, t);
+            let system = theme::current();
+            if system.contrast {
+                // Keep the exclamation mark and a static system-colored
+                // outline. A fixed red gradient can obscure custom text.
+                let border = CreateSolidBrush(system.ink);
+                FrameRect(dc, &pill.bounds, border);
+                let _ = DeleteObject(border);
+            } else {
+                alerts::paint(dc, pill, background, dpi, t);
+            }
         } else if matches!(style.design, 5 | 7) {
             let b = pill.bounds;
             let accent = style.accent(pill.accent);
@@ -1074,7 +1181,15 @@ unsafe fn draw_group(
             FillRect(dc, &mark, brush);
             let _ = DeleteObject(brush);
         }
-        draw_pill(dc, pill, background, dpi, style, fonts, warn.is_some());
+        draw_pill(
+            dc,
+            pill,
+            if warn.is_some() { background } else { surface },
+            dpi,
+            style,
+            fonts,
+            warn.is_some(),
+        );
     }
 }
 
@@ -1282,23 +1397,25 @@ unsafe fn draw_pill(
             15
         },
     );
-    let style = if warning {
-        Style {
-            opacity: 255,
-            ..style
+    let system = theme::current();
+    let ink = |color, minimum| {
+        if system.contrast {
+            system.ink
+        } else if warning {
+            foreground
+        } else {
+            style.blend(theme::legible(color, background, minimum), background)
         }
-    } else {
-        style
     };
     SetTextColor(
         dc,
-        style.blend(
+        ink(
             if pill.accent == Accent::Vpn(Some(true)) {
                 color
             } else {
                 title_color
             },
-            background,
+            3.5,
         ),
     );
     if let (Some((glyph, width)), Some(font)) = (pill.icon, fonts.icon) {
@@ -1318,7 +1435,7 @@ unsafe fn draw_pill(
     }
 
     SelectObject(dc, fonts.value);
-    SetTextColor(dc, style.blend(color, background));
+    SetTextColor(dc, ink(color, 4.5));
     let mut value: Vec<u16> = pill.value.encode_utf16().collect();
     draw_run(dc, &mut value, value_bounds, pill.icon.is_some());
 }
@@ -1353,7 +1470,12 @@ unsafe fn paint(hwnd: HWND, panel: Panel) {
             &view.labels,
             view.background,
             view.scale,
-            view.style,
+            // Only the settings preview blends against a flat background.
+            // Explorer composites the actual window over its live backdrop.
+            Style {
+                opacity: 255,
+                ..view.style
+            },
             view.highlight.then(|| wave_time(view.animate)),
         );
         let _ = BitBlt(
@@ -1404,7 +1526,7 @@ mod window_message_tests {
 
 unsafe fn create_panel(primary: bool) -> Option<HWND> {
     let hwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
         if primary { CLASS } else { mirror::MIRROR_CLASS },
         if primary {
             w!("ComfyTray Battery")
@@ -1484,12 +1606,7 @@ unsafe fn update_panels(force: bool) {
             || GetParent(hwnd).ok() != Some(bar)
             || fullscreen::should_refresh_hidden(IsWindowVisible(hwnd).as_bool(), covered)
         {
-            refresh(
-                hwnd,
-                bar,
-                primary,
-                readings.get_or_insert_with(|| mirror::items()),
-            );
+            refresh(hwnd, bar, primary, &mut readings);
         } else {
             order::ensure(hwnd, bar);
         }
@@ -1497,6 +1614,7 @@ unsafe fn update_panels(force: bool) {
 }
 
 unsafe fn refresh_shell_layout() {
+    theme::refresh();
     settings::invalidate();
     tooltip::dismiss();
     COLORS.with(|c| c.borrow_mut().clear());
@@ -1514,7 +1632,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED | HSHELL_WINDOWREPLACED
                 ) {
                     space::rescan();
+                } else if (wp.0 as u32 & 0x7fff) == HSHELL_WINDOWACTIVATED {
+                    // Acrylic can change when an app is activated. Coalesce
+                    // rapid Alt+Tab events and wait for the desktop to settle.
+                    SetTimer(hwnd, COLOR_TIMER, 550, None);
                 }
+            }
+            WM_DWMWINDOWMAXIMIZEDCHANGE => {
+                SetTimer(hwnd, COLOR_TIMER, 550, None);
             }
             WM_DEVICECHANGE
                 if matches!(
@@ -1570,7 +1695,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             // Explorer broadcasts a settings change to several windows.
             // Re-read profiles and sample the desktop once after the burst.
-            WM_SETTINGCHANGE => {
+            WM_SETTINGCHANGE
+            | WM_THEMECHANGED
+            | WM_SYSCOLORCHANGE
+            | WM_DWMCOLORIZATIONCOLORCHANGED
+            | WM_DWMCOMPOSITIONCHANGED => {
                 if SetTimer(hwnd, SHELL_TIMER, 60, None) == 0 {
                     refresh_shell_layout();
                 }
@@ -1578,12 +1707,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_TIMER if wp.0 == SHELL_TIMER => {
                 let _ = KillTimer(hwnd, SHELL_TIMER);
                 refresh_shell_layout();
+                // Windows can finish its theme/acrylic transition well after
+                // the first notification. Take one final sample, not a loop.
+                SetTimer(hwnd, COLOR_TIMER, 600, None);
+            }
+            WM_TIMER if wp.0 == COLOR_TIMER => {
+                let _ = KillTimer(hwnd, COLOR_TIMER);
+                COLORS.with(|c| c.borrow_mut().clear());
+                update_panels(true);
             }
             WM_TIMECHANGE => update_panels(true),
             m if m != 0 && m == TASKBAR_CREATED.with(|id| id.get()) => {
                 refresh_shell_layout();
             }
-            WM_DISPLAYCHANGE | WM_THEMECHANGED | WM_DPICHANGED | WM_DPICHANGED_AFTERPARENT => {
+            WM_DISPLAYCHANGE | WM_DPICHANGED | WM_DPICHANGED_AFTERPARENT => {
                 refresh_shell_layout();
             }
             mirror::SENSORS_UPDATED => {
@@ -1636,6 +1773,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         | WM_DPICHANGED_AFTERPARENT
         | WM_DISPLAYCHANGE
         | WM_SETTINGCHANGE
+        | WM_THEMECHANGED
+        | WM_SYSCOLORCHANGE
         | WM_TIMECHANGE
         | BATTERY_UPDATED
         | space::UPDATED
@@ -1745,6 +1884,7 @@ fn main() {
             return;
         };
         OWNER.with(|o| o.set(hwnd));
+        theme::refresh();
         drop(startup);
         TASKBAR_CREATED.with(|id| id.set(RegisterWindowMessageW(w!("TaskbarCreated"))));
         tooltip::start(instance, hwnd);
@@ -2083,10 +2223,8 @@ mod tests {
                 (String::new(), "RU".into(), Accent::Language),
             ];
             unsafe {
-                let (_, exact_width) = measure_row(
+                let (_, exact_width) = RowMeter::new(Style::default(), px(48, dpi), dpi).measure(
                     &items,
-                    px(48, dpi),
-                    dpi,
                     side_padding(dpi),
                     Style::default(),
                     false,

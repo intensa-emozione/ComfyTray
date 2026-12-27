@@ -1,4 +1,5 @@
-param([switch]$Designs,[switch]$Icons,[ValidateRange(0,7)][int]$Design=0)
+param([switch]$Designs,[switch]$Icons,[ValidateRange(0,7)][int]$Design=0,
+    [switch]$Transparency,[ValidateRange(0,120)][int]$HoldSeconds=0)
 $ErrorActionPreference='Stop'
 Add-Type @'
 using System;
@@ -34,6 +35,14 @@ public class ProfilePanels {
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     struct Rect { public int Left,Top,Right,Bottom; }
+    [DllImport("user32.dll")] static extern bool GetLayeredWindowAttributes(IntPtr h,out uint key,out byte alpha,out uint flags);
+    public static bool Alpha(bool primary,int value) {
+        IntPtr h=FindWindowEx(IntPtr.Zero,IntPtr.Zero,primary?"Shell_TrayWnd":"Shell_SecondaryTrayWnd",IntPtr.Zero);
+        if(h==IntPtr.Zero) return false;
+        IntPtr p=FindWindowEx(h,IntPtr.Zero,primary?"ComfyTray.Battery":"ComfyTray.Secondary",IntPtr.Zero);
+        uint key,flags;byte a;
+        return IsWindowVisible(p) && GetLayeredWindowAttributes(p,out key,out a,out flags) && (flags&3)==3 && a==value;
+    }
     public static int[] Widths() {
         var widths=new System.Collections.Generic.List<int>();
         foreach (bool primary in new[]{true,false}) {
@@ -67,7 +76,7 @@ function Check([int]$mask,[bool]$primary,[bool]$extra) {
     } while ($timer.ElapsedMilliseconds -lt 6000)
     throw "Timeout for $mask -> widths $widths"
 }
-if ($Icons) {
+if ($Icons -or $Transparency) {
     $names=@([ProfilePanels]::Profile($true),[ProfilePanels]::Profile($false))
     if ($names[0] -eq $names[1]) {throw 'Duplicate monitor ID'}
     $reg=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\ComfyTray\Profiles')
@@ -93,6 +102,35 @@ if ($Icons) {
             $bytes[4]=3
             $reg.SetValue($name,$bytes,[Microsoft.Win32.RegistryValueKind]::Binary)
             $test[$name]=$bytes
+        }
+        if ($Transparency) {
+            # Same design, different alpha on each monitor. Always include a
+            # change of opacity alone and a return to a fully opaque row.
+            $modes = if ($PSBoundParameters.ContainsKey('Design')) { @($Design) } else { 0..7 }
+            foreach ($mode in $modes) {
+                foreach($alpha in @(128,204,255)) {
+                    foreach($i in 0,1) {
+                        $name=$names[$i]
+                        $bytes=$test[$name].Clone()
+                        if (($reg.GetValue($name) -join ',') -ne ($test[$name] -join ',')){ throw 'Profile changed externally' }
+                        $bytes[3]=$mode
+                        $bytes[6]=if ($i -eq 0) {$alpha} else {383-$alpha}
+                        $reg.SetValue($name,$bytes,[Microsoft.Win32.RegistryValueKind]::Binary)
+                        $test[$name]=$bytes
+                    }
+                    [ProfilePanels]::Refresh()
+                    $timer=[Diagnostics.Stopwatch]::StartNew()
+                    do {
+                        Start-Sleep -Milliseconds 90
+                        $ok=[ProfilePanels]::Alpha($true,$alpha) -and [ProfilePanels]::Alpha($false,(383-$alpha))
+                    } while (!$ok -and $timer.ElapsedMilliseconds -lt 2500)
+                    if (!$ok){throw "Unexpected opacity for design $mode alpha $alpha"}
+                    if ($alpha -eq 204) {Start-Sleep -Milliseconds 130}
+                }
+                "PASS: design $mode, separate alpha on both panels"
+            }
+            if ($HoldSeconds) {Start-Sleep -Seconds $HoldSeconds}
+            return
         }
         [ProfilePanels]::Refresh()
         Start-Sleep -Milliseconds 850
