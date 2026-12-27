@@ -24,11 +24,24 @@ pub const MENU: u32 = WM_APP + 12;
 const NO_TIPS: u32 = 1 << 30;
 const NO_ALERTS: u32 = 1 << 31;
 
+// Read the global flags once for the UI thread, not once per hover tick.
+// Writes, imports, display and Windows settings changes invalidate both caches.
+fn flags() -> u32 {
+    FLAGS.with(|cached| {
+        if let Some(value) = cached.get() {
+            return value;
+        }
+        let value = load();
+        cached.set(Some(value));
+        value
+    })
+}
+
 pub fn alerts_enabled() -> bool {
-    load() & NO_ALERTS == 0
+    flags() & NO_ALERTS == 0
 }
 pub fn tips_enabled() -> bool {
-    !OPEN.with(Cell::get) && load() & NO_TIPS == 0
+    !OPEN.with(Cell::get) && flags() & NO_TIPS == 0
 }
 
 const PROFILES: PCWSTR = w!("Software\\ComfyTray\\Profiles");
@@ -224,6 +237,7 @@ unsafe fn screen(monitor: HMONITOR, primary: Option<bool>) -> Option<Screen> {
 }
 
 pub fn invalidate() {
+    FLAGS.with(|f| f.set(None));
     CACHE.with(|c| c.borrow_mut().clear());
 }
 
@@ -310,6 +324,7 @@ fn change(flags: u32, shift: usize, cmd: i32) -> u32 {
 }
 
 thread_local! {
+    static FLAGS: Cell<Option<u32>> = const { Cell::new(None) };
     static CACHE: RefCell<Vec<(HWND, Profile)>> = const { RefCell::new(Vec::new()) };
     static PRESSED: Cell<Option<HWND>> = const { Cell::new(None) };
     static TARGET: Cell<Option<(HWND, POINT)>> = const { Cell::new(None) };
@@ -554,6 +569,14 @@ fn reject_corrupt_profiles() {
         bad[i] = value;
         assert!(!valid_profile(&bad));
     }
+}
+
+#[test]
+fn global_flags_share_profile_invalidation() {
+    FLAGS.with(|f| f.set(Some(NO_ALERTS | NO_TIPS)));
+    assert!(!tips_enabled() && !alerts_enabled());
+    invalidate();
+    assert_eq!(FLAGS.with(Cell::get), None);
 }
 
 #[test]

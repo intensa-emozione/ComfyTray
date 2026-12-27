@@ -14,13 +14,16 @@ const DONE: i32 = 711;
 const CLOSE: i32 = 712;
 const REFRESH: i32 = 713;
 const PREVIEW_TIMER: usize = 1;
+const RESULT_TIMER: usize = 2;
 fn warning_area(dpi: i32) -> RECT {
     rect(px(246, dpi), px(164, dpi), px(372, dpi), px(206, dpi))
 }
 
 struct Dialog {
     hwnd: HWND,
+    warning_row: std::cell::OnceCell<Vec<Pill>>,
     battery: bool,
+    poll_result: Option<String>,
     monitor: HMONITOR,
     screen: Screen,
     dpi: i32,
@@ -135,7 +138,9 @@ pub(super) unsafe fn open(owner: HWND, monitor: HMONITOR, pt: POINT, battery: bo
     );
     let state = Dialog {
         hwnd,
+        warning_row: Default::default(),
         battery,
+        poll_result: None,
         monitor,
         can_copy: can_copy(&s),
         screen: s,
@@ -279,8 +284,7 @@ impl Canvas {
         );
     }
 
-    unsafe fn preview(&self, r: RECT, style: Style, low: bool, motion: bool) {
-        self.fill(r, self.bg, self.bg, 9);
+    unsafe fn preview_layout(&self, r: RECT, style: Style, low: bool) -> Vec<Pill> {
         let entries = if low {
             vec![("Мышь".into(), "12%!".into(), Accent::Battery(12))]
         } else {
@@ -300,19 +304,15 @@ impl Canvas {
             label.bounds.top += r.top;
             label.bounds.bottom += r.top;
         }
-        draw_row(
-            self.dc,
-            &row,
-            self.bg,
-            self.dpi,
-            style,
-            low.then(|| wave_time(motion)),
-        );
+        row
     }
 
     unsafe fn looks(&mut self, s: Style) {
         self.fill(self.area(20, 108, 420, 54), self.surface, self.surface, 10);
-        self.preview(self.area(28, 112, 404, 46), s, false, false);
+        let r = self.area(28, 112, 404, 46);
+        self.fill(r, self.bg, self.bg, 9);
+        let row = self.preview_layout(r, s, false);
+        draw_row(self.dc, &row, self.bg, self.dpi, s, None);
         self.caption(165, "Оформление");
         for (i, title) in DESIGNS.iter().enumerate() {
             let x = 20 + 107 * (i % 4) as i32;
@@ -491,7 +491,7 @@ impl Canvas {
         let enabled = d.flags & NO_ALERTS == 0;
         self.toggle(20, 160, 420, 50, 14, "Подсветка низкого заряда", enabled);
         if enabled {
-            self.warning(d.motion);
+            self.warning(d);
         }
         self.caption(221, "Пороги заряда");
         for (i, [a, b, c]) in alerts::PRESETS.into_iter().enumerate() {
@@ -536,15 +536,24 @@ impl Canvas {
         self.button(self.area(20, 459, 420, 37), 12, "Закрыть ComfyTray", false);
     }
 
-    unsafe fn warning(&self, motion: bool) {
-        self.preview(
-            warning_area(self.dpi),
-            Style {
-                display: appearance::ICONS,
-                ..Style::default()
-            },
-            true,
-            motion,
+    unsafe fn warning(&self, d: &Dialog) {
+        let r = warning_area(self.dpi);
+        self.fill(r, self.bg, self.bg, 9);
+        let style = Style {
+            display: appearance::ICONS,
+            ..Style::default()
+        };
+        // At 15 fps only the wave changes. DPI is fixed for this dialog.
+        let row = d
+            .warning_row
+            .get_or_init(|| self.preview_layout(r, style, true));
+        draw_row(
+            self.dc,
+            row,
+            self.bg,
+            self.dpi,
+            style,
+            Some(wave_time(d.motion)),
         );
     }
 
@@ -582,7 +591,7 @@ impl Canvas {
             let (id, label) = if POLLING.with(Cell::get) {
                 (0, "Обновление…")
             } else {
-                (REFRESH, "Обновить")
+                (REFRESH, d.poll_result.as_deref().unwrap_or("Обновить"))
             };
             self.button(self.area(204, 522, 118, 35), id, label, false);
         }
@@ -651,7 +660,7 @@ unsafe fn paint(hwnd: HWND) {
         };
         if preview_only {
             c.fill(dirty, surface, surface, 0);
-            c.warning(d.motion);
+            c.warning(d);
         } else {
             c.buttons.clear();
             c.draw(d);
@@ -720,9 +729,41 @@ unsafe fn preview_timer(hwnd: HWND) {
     }
 }
 
-pub(crate) unsafe fn battery_polled() {
-    POLLING.with(|p| p.set(false));
+fn reply_count(n: usize) -> String {
+    if n == 0 {
+        return "Нет ответа".into();
+    }
+    let word = match (n % 100, n % 10) {
+        (11..=14, _) => "ответов",
+        (_, 1) => "ответ",
+        (_, 2..=4) => "ответа",
+        _ => "ответов",
+    };
+    format!("{n} {word}")
+}
+
+#[test]
+fn refresh_feedback_distinguishes_cached_and_live_counts() {
+    for (count, label) in [
+        (0, "Нет ответа"),
+        (1, "1 ответ"),
+        (3, "3 ответа"),
+        (11, "11 ответов"),
+        (14, "14 ответов"),
+        (21, "21 ответ"),
+    ] {
+        assert_eq!(reply_count(count), label);
+    }
+}
+
+pub(crate) unsafe fn battery_polled(replies: usize) {
+    if !POLLING.with(|p| p.replace(false)) {
+        return;
+    }
     if let Some(hwnd) = edit(|d| d.battery.then_some(d.hwnd)) {
+        if SetTimer(hwnd, RESULT_TIMER, 1800, None) != 0 {
+            edit(|d| d.poll_result = Some(reply_count(replies)));
+        }
         let _ = InvalidateRect(hwnd, None, false);
     }
 }
@@ -737,6 +778,8 @@ unsafe fn apply(hwnd: HWND, id: i32) {
             && BATTERY_WAKE.get().is_some_and(|tx| tx.send(true).is_ok())
         {
             POLLING.with(|p| p.set(true));
+            let _ = KillTimer(hwnd, RESULT_TIMER);
+            edit(|d| d.poll_result = None);
             let _ = InvalidateRect(hwnd, None, false);
         }
         return;
@@ -842,6 +885,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => paint(hwnd),
+        WM_TIMER if wp.0 == RESULT_TIMER => {
+            let _ = KillTimer(hwnd, RESULT_TIMER);
+            edit(|d| d.poll_result = None);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
         WM_TIMER if wp.0 == PREVIEW_TIMER => {
             let area = edit(|d| warning_area(d.dpi));
             let _ = InvalidateRect(hwnd, Some(&area), false);

@@ -25,20 +25,30 @@ fn percent(value: &BTH_LE_GATT_CHARACTERISTIC_VALUE) -> Option<u8> {
     (value.DataSize == 1 && value.Data[0] <= 100).then_some(value.Data[0])
 }
 
+// A slow radio may consume the entire deadline on one device. Rotate who
+// goes first so one timeout cannot permanently starve every subsequent ID.
+fn rotate_first<T>(devices: &mut [T], batch: usize) {
+    if !devices.is_empty() {
+        devices.rotate_left(batch % devices.len());
+    }
+}
+
 // A synchronous GATT call can wait for the radio for several seconds. Allow
 // only one pending batch and keep the regular receiver poll on schedule.
-pub(super) fn poll(missing: Vec<(u32, Vec<u16>)>) -> Vec<(u32, u8)> {
+pub(super) fn poll(mut missing: Vec<(u32, Vec<u16>)>) -> Vec<(u32, u8)> {
     use std::{
         sync::{
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             mpsc,
         },
         time::{Duration, Instant},
     };
     static BUSY: AtomicBool = AtomicBool::new(false);
+    static BATCH: AtomicUsize = AtomicUsize::new(0);
     if missing.is_empty() || BUSY.swap(true, Ordering::AcqRel) {
         return Vec::new();
     }
+    rotate_first(&mut missing, BATCH.fetch_add(1, Ordering::Relaxed));
     let (tx, rx) = mpsc::channel();
     let deadline = Instant::now() + Duration::from_millis(900);
     if std::thread::Builder::new()
@@ -123,6 +133,16 @@ fn level(id: PCWSTR) -> Option<u8> {
         .ok()?;
     }
     percent(&value)
+}
+
+#[test]
+fn one_device_per_deadline_still_reaches_the_whole_list() {
+    for batch in 0..6 {
+        let mut ids = [1, 2, 3];
+        rotate_first(&mut ids, batch);
+        assert_eq!(ids[0], batch % 3 + 1);
+    }
+    rotate_first::<u32>(&mut [], 0);
 }
 
 #[test]

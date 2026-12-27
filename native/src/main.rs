@@ -46,6 +46,7 @@ const POLL: Duration = Duration::from_secs(10);
 const BATTERY_UPDATED: u32 = WM_APP + 1;
 const DEVICE_TIMER: usize = 103;
 const WAVE_TIMER: usize = 104;
+const SHELL_TIMER: usize = 105;
 const FRAME_MS: u32 = 66;
 static BATTERY_WAKE: std::sync::OnceLock<std::sync::mpsc::Sender<bool>> =
     std::sync::OnceLock::new();
@@ -359,6 +360,7 @@ fn text_color(background: COLORREF) -> COLORREF {
 #[derive(Default, PartialEq)]
 struct Widget {
     bounds: RECT,
+    available: i32,
     labels: Vec<Pill>,
     background: COLORREF,
     scale: i32,
@@ -437,7 +439,51 @@ unsafe fn wave_time(animate: bool) -> u64 {
     }
 }
 
-unsafe fn refresh(hwnd: HWND, bar: HWND, primary: bool) {
+// The text meter normalizes all digits to '0'. Changing a temperature
+// within the same digit count cannot change any measured run. Validate
+// the complete row before changing even one pill, including compact views.
+fn same_layout(pill: &Pill, (title, value, accent): &Item) -> bool {
+    if *title != pill.full_title {
+        return false;
+    }
+    match (pill.accent, *accent) {
+        (Accent::Cpu(Some(_)), Accent::Cpu(Some(_)))
+        | (Accent::Gpu(Some(_)), Accent::Gpu(Some(_))) => pill.value.len() == value.len(),
+        _ => pill.accent == *accent && pill.value == *value,
+    }
+}
+
+fn update_values(labels: &mut [Pill], entries: &[Item]) -> Option<RECT> {
+    let mut dirty: Option<RECT> = None;
+    for (p, (_, value, accent)) in labels.iter_mut().zip(entries) {
+        if p.accent == *accent && p.value == *value {
+            continue;
+        }
+        p.value.clone_from(value);
+        p.accent = *accent;
+        // Include the outer padding of individually tinted cards.
+        let mut r = p.bounds;
+        r.left -= p.pad;
+        r.right += p.pad;
+        if let Some(area) = &mut dirty {
+            area.left = area.left.min(r.left);
+            area.right = area.right.max(r.right);
+        } else {
+            dirty = Some(r);
+        }
+    }
+    dirty
+}
+
+fn colors_fresh(hwnd: HWND) -> bool {
+    COLORS.with(|c| {
+        c.borrow()
+            .get(&(hwnd.0 as usize))
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+    })
+}
+
+unsafe fn refresh(hwnd: HWND, bar: HWND, primary: bool, readings: &[Item]) {
     let Some(panel) = bounds(bar) else {
         hide(hwnd);
         return;
@@ -466,7 +512,7 @@ unsafe fn refresh(hwnd: HWND, bar: HWND, primary: bool) {
         return;
     }
     let dpi = GetDpiForWindow(bar).max(96) as i32;
-    let mut entries = mirror::items();
+    let mut entries = readings.to_vec();
     filter_items(&mut entries, primary, bar);
     let style = settings::style(bar);
     if entries.is_empty() {
@@ -502,18 +548,53 @@ unsafe fn refresh(hwnd: HWND, bar: HWND, primary: bool) {
     };
     let widget_h = (panel.bottom - top).max(1);
     let available = (right - trailing - content_end.max(panel.left) - px(8, dpi)).max(0);
+    let clock_mask = if !primary && entries.iter().any(|e| e.2 == Accent::Clock) {
+        clock_left.map_or_else(|| px(112, dpi), |edge| right - edge)
+    } else {
+        0
+    };
+    if colors_fresh(hwnd) && GetParent(hwnd).ok() == Some(bar) {
+        let actual = bounds(hwnd);
+        let reused = Panel(hwnd).with(|cell| {
+            let mut view = cell.borrow_mut();
+            if actual != Some(view.bounds)
+                || view.bounds.top != top
+                || view.bounds.bottom != panel.bottom
+                || view.bounds.right != right
+                || view.scale != dpi
+                || view.available != available
+                || view.style != style
+                || view.clock_mask != clock_mask
+                || view.labels.len() != entries.len()
+                || view.highlight
+                    != (entries.iter().any(|e| alerts::active(e.2)) && settings::alerts_enabled())
+                || view.animate != (view.highlight && preferences::waves())
+                || !view
+                    .labels
+                    .iter()
+                    .zip(&entries)
+                    .all(|(p, e)| same_layout(p, e))
+            {
+                return None;
+            }
+            Some(update_values(&mut view.labels, &entries))
+        });
+        if let Some(dirty) = reused {
+            order::ensure(hwnd, bar);
+            if let Some(r) = dirty {
+                let _ = InvalidateRect(hwnd, Some(&r), false);
+                let _ = UpdateWindow(hwnd);
+            }
+            return;
+        }
+    }
     let (labels, x) = styled_layout(entries, available, widget_h, dpi, style);
     if labels.is_empty() {
         hide(hwnd);
         return;
     }
-    // Explorer's clock stays at the right edge even if the user moved our
-    // clock to the left or chose a time-only display.
-    let clock_mask = if !primary && labels.iter().any(|p| p.accent == Accent::Clock) {
-        clock_left.map_or_else(|| px(112, dpi), |edge| right - edge)
-    } else {
-        0
-    };
+    // Every fallback that drops cards retains the clock when present.
+    debug_assert!(clock_mask == 0 || labels.iter().any(|p| p.accent == Accent::Clock));
     let width = (x + trailing).max(clock_mask);
     if width > available + trailing {
         hide(hwnd);
@@ -533,6 +614,7 @@ unsafe fn refresh(hwnd: HWND, bar: HWND, primary: bool) {
     let highlight = labels.iter().any(|p| alerts::active(p.accent)) && settings::alerts_enabled();
     let new_view = Widget {
         bounds: desired,
+        available,
         labels,
         background,
         scale: dpi,
@@ -891,13 +973,7 @@ unsafe fn taskbar_colors(
     // Reading the desktop forces a GPU synchronization. Temperatures change
     // frequently, whereas taskbar color is stable between theme changes.
     let key = panel.0 .0 as usize;
-    if same_position
-        && COLORS.with(|c| {
-            c.borrow()
-                .get(&key)
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
-        })
-    {
+    if same_position && colors_fresh(panel.0) {
         return previous;
     }
     let point = POINT {
@@ -1007,11 +1083,10 @@ unsafe fn measure_text(dc: HDC, text: &str) -> i32 {
     if text.is_empty() {
         return 0;
     }
-    let sample: String = text
-        .chars()
-        .map(|c| if c.is_ascii_digit() { '0' } else { c })
+    let units: Vec<u16> = text
+        .encode_utf16()
+        .map(|c| if (48..=57).contains(&c) { 48 } else { c })
         .collect();
-    let units: Vec<u16> = sample.encode_utf16().collect();
     let mut size = SIZE::default();
     let _ = GetTextExtentPoint32W(dc, &units, &mut size);
     size.cx
@@ -1073,11 +1148,14 @@ unsafe fn draw_group(
     fonts: &RowFonts,
     wave: Option<u64>,
 ) {
+    let mut bounds = pills[0].bounds;
+    bounds.left -= pills[0].pad;
+    bounds.right = pills.last().unwrap().bounds.right + pills[0].pad;
+    if !RectVisible(dc, &bounds).as_bool() {
+        return;
+    }
     let foreground = text_color(background);
     if !matches!(style.design, 2 | 5) {
-        let mut bounds = pills[0].bounds;
-        bounds.left -= pills[0].pad;
-        bounds.right = pills.last().unwrap().bounds.right + pills[0].pad;
         let tint = style.accent(pills[0].accent);
         let surface = style.blend(
             match style.design {
@@ -1445,7 +1523,7 @@ unsafe fn paint(hwnd: HWND, panel: Panel) {
         FillRect(mem, &rect(0, 0, w, h), background);
         // Keep Explorer's taskbar edges visible. Only mask the native clock
         // behind our date and time, including text outside the rounded card.
-        if view.clock_mask > 0 {
+        if view.clock_mask > 0 && dirty.right > w - view.clock_mask {
             let margin = px(3, view.scale).min(h / 8);
             let width = view.clock_mask;
             if view.clock_strip.len() != width as usize
@@ -1603,6 +1681,7 @@ unsafe fn update_panels(force: bool) {
             MonitorFromWindow(*bar, MONITOR_DEFAULTTONEAREST)
         }
     }));
+    let mut readings = None;
     for (&(bar, primary, hwnd), covered) in panels.iter().zip(coverage) {
         if bar.is_invalid() {
             continue;
@@ -1615,7 +1694,12 @@ unsafe fn update_panels(force: bool) {
             || GetParent(hwnd).ok() != Some(bar)
             || fullscreen::should_refresh_hidden(IsWindowVisible(hwnd).as_bool(), covered)
         {
-            refresh(hwnd, bar, primary);
+            refresh(
+                hwnd,
+                bar,
+                primary,
+                readings.get_or_insert_with(|| mirror::items()),
+            );
         } else {
             order::ensure(hwnd, bar);
         }
@@ -1681,7 +1765,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             BATTERY_UPDATED => {
                 update_panels(true);
                 if wp.0 != 0 {
-                    settings::battery_polled();
+                    settings::battery_polled(lp.0 as usize);
                 }
             }
             WM_TIMER if wp.0 == fullscreen::TIMER => {
@@ -1694,6 +1778,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = KillTimer(hwnd, wp.0);
                 update_panels(true);
             }
+            // Explorer broadcasts a settings change to several windows.
+            // Re-read profiles and sample the desktop once after the burst.
+            WM_SETTINGCHANGE => {
+                if SetTimer(hwnd, SHELL_TIMER, 60, None) == 0 {
+                    refresh_shell_layout();
+                }
+            }
+            WM_TIMER if wp.0 == SHELL_TIMER => {
+                let _ = KillTimer(hwnd, SHELL_TIMER);
+                refresh_shell_layout();
+            }
             WM_TIMER | WM_TIMECHANGE => {
                 mirror::schedule_clock(hwnd);
                 update_panels(true);
@@ -1701,11 +1796,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             m if m != 0 && m == TASKBAR_CREATED.with(|id| id.get()) => {
                 refresh_shell_layout();
             }
-            WM_DISPLAYCHANGE
-            | WM_SETTINGCHANGE
-            | WM_THEMECHANGED
-            | WM_DPICHANGED
-            | WM_DPICHANGED_AFTERPARENT => {
+            WM_DISPLAYCHANGE | WM_THEMECHANGED | WM_DPICHANGED | WM_DPICHANGED_AFTERPARENT => {
                 refresh_shell_layout();
             }
             mirror::SENSORS_UPDATED => {
@@ -1772,12 +1863,44 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+// Serialize the check and creation of the controller within a Windows
+// session. Otherwise Startup and a simultaneous shortcut can both win.
+struct StartupLock(HANDLE);
+
+impl StartupLock {
+    unsafe fn acquire() -> Option<Self> {
+        use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        let handle = CreateMutexW(None, false, w!("Local\\ComfyTray.Startup")).ok()?;
+        if matches!(
+            WaitForSingleObject(handle, 3000),
+            WAIT_OBJECT_0 | WAIT_ABANDONED
+        ) {
+            Some(Self(handle))
+        } else {
+            let _ = CloseHandle(handle);
+            None
+        }
+    }
+}
+
+impl Drop for StartupLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::System::Threading::ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 fn main() {
     unsafe {
         let arg = std::env::args().nth(1).unwrap_or_default();
         if !matches!(arg.as_str(), "" | "--start" | "--settings" | "--stop") {
             std::process::exit(2);
         }
+        let Some(startup) = StartupLock::acquire() else {
+            return;
+        };
         if let Some(old) = FindWindowW(CONTROLLER, None)
             .or_else(|_| FindWindowW(CLASS, None))
             .ok()
@@ -1833,6 +1956,7 @@ fn main() {
             return;
         };
         OWNER.with(|o| o.set(hwnd));
+        drop(startup);
         TASKBAR_CREATED.with(|id| id.set(RegisterWindowMessageW(w!("TaskbarCreated"))));
         tooltip::start(instance, hwnd);
         let hook = settings::listen();
@@ -1856,6 +1980,7 @@ fn main() {
         thread::spawn(move || loop {
             let start = Instant::now();
             let readings = battery::readings();
+            let replies = readings.len();
             let snapshot = READINGS.lock().ok().and_then(|mut cache| {
                 let previous = cache.clone();
                 remember_readings(&mut cache, readings);
@@ -1865,7 +1990,7 @@ fn main() {
                 HWND(notify_hwnd as *mut std::ffi::c_void),
                 BATTERY_UPDATED,
                 WPARAM(manual as usize),
-                LPARAM(0),
+                LPARAM(replies as isize),
             );
             if let Some(cache) = snapshot {
                 save_battery_cache(&cache);
@@ -1905,6 +2030,54 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temperature_update_reuses_only_equivalent_layouts() {
+        let temp = |n| ("CPU".into(), format!("{n}°C"), Accent::Cpu(Some(n)));
+        for design in 0..settings::DESIGNS.len() as u8 {
+            for display in 0..=appearance::ICONS {
+                let style = Style {
+                    design,
+                    display,
+                    ..Style::default()
+                };
+                let layout = |n| unsafe {
+                    styled_layout(
+                        vec![
+                            ("Мышь".into(), "50%".into(), Accent::Battery(50)),
+                            temp(n),
+                            ("GPU".into(), "42°C".into(), Accent::Gpu(Some(42))),
+                        ],
+                        920,
+                        84,
+                        168,
+                        style,
+                    )
+                };
+                let (mut original, width) = layout(48);
+                assert!(!same_layout(&original[1], &temp(100)));
+                assert!(!same_layout(&original[1], &temp(9)));
+                let (expected, new_width) = layout(71);
+                let mut entries = expected
+                    .iter()
+                    .map(|p| (p.full_title.clone(), p.value.clone(), p.accent))
+                    .collect::<Vec<_>>();
+                assert!(original
+                    .iter()
+                    .zip(&entries)
+                    .all(|(p, e)| same_layout(p, e)));
+                let dirty = update_values(&mut original, &entries).unwrap();
+                assert!(dirty.left > 0 && dirty.right < width);
+                assert_eq!(
+                    (original.as_slice(), width),
+                    (expected.as_slice(), new_width)
+                );
+                assert!(update_values(&mut original, &entries).is_none());
+                entries.swap(1, 2);
+                assert!(!same_layout(&original[1], &entries[1]));
+            }
+        }
+    }
 
     #[test]
     fn metric_cards_keep_their_bounds_as_readings_change() {

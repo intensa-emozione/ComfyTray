@@ -1,4 +1,4 @@
-param([switch]$ExitTest,[switch]$ToggleTest,[switch]$Edges,[switch]$Native,[switch]$Capture,[switch]$BatteryRefresh)
+param([switch]$ExitTest,[switch]$ToggleTest,[switch]$Edges,[switch]$Native,[switch]$Capture,[switch]$BatteryRefresh,[switch]$BatteryFeedback)
 $ErrorActionPreference='Stop'
 Add-Type @'
 using System;
@@ -167,6 +167,14 @@ function Save-Tab($screen,$tab) {
         if (($menu.CaptureBounds() -join ',') -ne ($b -join ',')) {throw 'Settings moved during capture'}
         $path="$env:TEMP\opencode\Menu-$screen-$tab.png"
         $img.Save($path,[Drawing.Imaging.ImageFormat]::Png)
+        if ($BatteryFeedback) {
+            $r=[Drawing.Rectangle]::new([int](211*$b[2]/460),[int](526*$b[3]/570),[int](104*$b[2]/460),[int](27*$b[3]/570))
+            $label=$img.Clone($r,$img.PixelFormat)
+            try {
+                $path="$env:TEMP\opencode\Label-$tab.png"
+                $label.Save($path,[Drawing.Imaging.ImageFormat]::Png)
+            } finally { $label.Dispose() }
+        }
         (Get-FileHash -LiteralPath $path).Hash
     } finally { $img.Dispose() }
 }
@@ -203,7 +211,7 @@ $current=Get-Process ComfyTray
 $menu=[MenuCheck]::new($current.Id)
 $old=[MenuCheck]::SetThreadDpiAwarenessContext([IntPtr](-4))
 try {
-    if ($Capture) {
+    if ($Capture -or $BatteryFeedback) {
         Add-Type -AssemblyName System.Drawing
         [void][IO.Directory]::CreateDirectory("$env:TEMP\opencode")
     } elseif ($Native) {
@@ -215,6 +223,19 @@ try {
             $menu.Close()
             Start-Sleep -Milliseconds 110
         }
+        return
+    }
+    if ($BatteryFeedback) {
+        # Verify completion even when every receiver is asleep. Capture just
+        # the footer label so changing live values or focus cannot hide a failure.
+        $menu.Open($true,8,50)
+        $menu.Click(260,540)
+        Start-Sleep -Milliseconds 400
+        $result = Save-Tab 'battery' 'result'
+        Start-Sleep -Milliseconds 2100
+        $ready = Save-Tab 'battery' 'ready'
+        if ($result -eq $ready) {throw 'No temporary poll result in the footer'}
+        Write-Host 'PASS: battery poll result appears and clears'
         return
     }
     if ($BatteryRefresh) {

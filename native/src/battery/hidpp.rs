@@ -71,12 +71,10 @@ fn sample(slot: u8, mut send: impl FnMut(Frame) -> Option<Payload>) -> Option<(S
 
 pub(super) fn read(handle: &Handle, slots: u8, out: &mut Vec<(String, u8)>) {
     for slot in 1..=slots {
-        let start = Instant::now();
+        // All feature lookups, status and name chunks share the slot's budget.
+        let deadline = Instant::now() + QUERY_TIMEOUT;
         if let Some(reading) = sample(slot, |frame| {
-            if start.elapsed() >= QUERY_TIMEOUT {
-                return None;
-            }
-            handle.query(&frame, 20, |r| reply(&frame, r))?
+            handle.query_until(&frame, 20, deadline, |r| reply(&frame, r))?
         }) {
             out.push(reading);
         }

@@ -70,9 +70,12 @@ public static class RefreshTest {
                         throw new Exception("Bounds changed: " + names[i] + ", round " + round);
                 }
             }
+            // Let the coalesced WM_SETTINGCHANGE timer and geometry scan run.
+            System.Threading.Thread.Sleep(450);
+            for (int i = 0; i < 2; i++) Check(p, windows[i], names[i]);
             int after = Gdi(p);
             if (after - before > 10) throw new Exception("GDI growth: " + before + " -> " + after);
-            return "PASS: " + rounds + " refreshes per window; GDI: " + before + " -> " + after;
+            return "PASS: " + rounds + " settings notifications per window; GDI: " + before + " -> " + after;
         }
     }
 }

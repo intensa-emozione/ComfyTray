@@ -28,7 +28,10 @@ pub struct Chip {
 impl Chip {
     pub fn details(self) -> String {
         let mut lines = vec!["HWiNFO".to_owned()];
-        lines.extend(crate::gpu::load_and_fan(self.load.map(|v| v as u32), self.fan_rpm));
+        lines.extend(crate::gpu::load_and_fan(
+            self.load.map(|v| v as u32),
+            self.fan_rpm,
+        ));
         if let Some(v) = self.mhz {
             lines.push(format!("Частота GPU: {v} МГц"));
         }
@@ -58,15 +61,28 @@ fn field(bytes: &[u8]) -> &[u8] {
 
 fn cpu_temperature(label: &[u8]) -> bool {
     const EXCLUDE: &[&[u8]] = &[
-        b"distance", b"tjmax", b"tj max", b"limit", b"margin", b"offset",
-        b"critical", b"threshold", b"vrm", b"vr ", b"mosfet", b"dimm",
+        b"distance",
+        b"tjmax",
+        b"tj max",
+        b"limit",
+        b"margin",
+        b"offset",
+        b"critical",
+        b"threshold",
+        b"vrm",
+        b"vr ",
+        b"mosfet",
+        b"dimm",
     ];
-    !label.is_empty() && !EXCLUDE.iter().any(|key| {
-        label.windows(key.len()).any(|part| part.eq_ignore_ascii_case(key))
-    })
+    !label.is_empty()
+        && !EXCLUDE.iter().any(|key| {
+            label
+                .windows(key.len())
+                .any(|part| part.eq_ignore_ascii_case(key))
+        })
 }
 
-fn parse(data: &[u8], now: u64) -> Option<Snapshot> {
+fn timestamp(data: &[u8], now: u64) -> Option<u64> {
     if data.len() < HEADER
         || data.len() > MAX_BYTES
         || !matches!(&data[..4], b"HWiS" | b"SiWH")
@@ -75,9 +91,11 @@ fn parse(data: &[u8], now: u64) -> Option<Snapshot> {
         return None;
     }
     let timestamp = u64::from_le_bytes(data[12..20].try_into().ok()?);
-    if now.checked_sub(timestamp)? >= 10 {
-        return None;
-    }
+    (now.checked_sub(timestamp)? < 10).then_some(timestamp)
+}
+
+fn parse(data: &[u8], now: u64) -> Option<Snapshot> {
+    let timestamp = timestamp(data, now)?;
     // Both layouts retain the same ANSI fields and append optional strings.
     let section = |offset, minimum, max_count| {
         let start = number(data, offset) as usize;
@@ -94,7 +112,7 @@ fn parse(data: &[u8], now: u64) -> Option<Snapshot> {
     if end > number(data, 32) as usize {
         return None;
     }
-    let mut groups = Vec::new();
+    let mut groups = Vec::with_capacity(sensors.len() / ss);
     for row in sensors.chunks_exact(ss) {
         let name = field(&row[8..136]);
         let cpu = name.starts_with(b"CPU [#");
@@ -162,7 +180,14 @@ fn parse(data: &[u8], now: u64) -> Option<Snapshot> {
         groups
             .iter()
             .filter(|g| g.0 == cpu && g.3 > 0)
-            .max_by_key(|g| (g.3, g.2.deciwatts.is_some(), std::cmp::Reverse(g.2.id)))
+            // An intermittent power counter must not switch the selected GPU.
+            .max_by_key(|g| {
+                (
+                    g.3,
+                    cpu && g.2.deciwatts.is_some(),
+                    std::cmp::Reverse(g.2.id),
+                )
+            })
             .map(|g| g.2)
     };
     Some(Snapshot {
@@ -172,7 +197,7 @@ fn parse(data: &[u8], now: u64) -> Option<Snapshot> {
     })
 }
 
-unsafe fn copy_view(view: MEMORY_MAPPED_VIEW_ADDRESS) -> Option<Vec<u8>> {
+unsafe fn copy_view(view: MEMORY_MAPPED_VIEW_ADDRESS, previous: Option<u64>) -> Option<Vec<u8>> {
     let mut info = MEMORY_BASIC_INFORMATION::default();
     if VirtualQuery(Some(view.Value), &mut info, std::mem::size_of_val(&info)) == 0
         || info.State != MEM_COMMIT
@@ -184,6 +209,12 @@ unsafe fn copy_view(view: MEMORY_MAPPED_VIEW_ADDRESS) -> Option<Vec<u8>> {
     let ptr = view.Value.cast::<u8>();
     let mut header = [0; HEADER];
     std::ptr::copy_nonoverlapping(ptr, header.as_mut_ptr(), HEADER);
+    // Inspect just the header before copying a potentially multi-MiB snapshot
+    // while holding the publisher's mutex.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    if Some(timestamp(&header, now)?) == previous {
+        return None;
+    }
     let len = (number(&header, 32) as usize)
         .checked_add((number(&header, 36) as usize).checked_mul(number(&header, 40) as usize)?)?;
     if !(HEADER..=info.RegionSize.min(MAX_BYTES)).contains(&len) {
@@ -194,7 +225,7 @@ unsafe fn copy_view(view: MEMORY_MAPPED_VIEW_ADDRESS) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn read_mapping(mapping: PCWSTR, mutex: PCWSTR) -> Option<Snapshot> {
+fn read_mapping(mapping: PCWSTR, mutex: PCWSTR, previous: Option<u64>) -> Option<Snapshot> {
     let bytes = unsafe {
         let file = OpenFileMappingW(FILE_MAP_READ.0, false, mapping).ok()?;
         let view = MapViewOfFile(file, FILE_MAP_READ, 0, 0, 0);
@@ -211,7 +242,7 @@ fn read_mapping(mapping: PCWSTR, mutex: PCWSTR) -> Option<Snapshot> {
             let status = WaitForSingleObject(lock, 10);
             if status == WAIT_OBJECT_0 || status == WAIT_ABANDONED {
                 if status == WAIT_OBJECT_0 {
-                    bytes = copy_view(view);
+                    bytes = copy_view(view, previous);
                 }
                 let _ = ReleaseMutex(lock);
             }
@@ -226,10 +257,11 @@ fn read_mapping(mapping: PCWSTR, mutex: PCWSTR) -> Option<Snapshot> {
     )
 }
 
-pub fn read() -> Option<Snapshot> {
+pub fn read(previous: Option<u64>) -> Option<Snapshot> {
     read_mapping(
         w!("Global\\HWiNFO_SENS_SM2"),
         w!("Global\\HWiNFO_SM2_MUTEX"),
+        previous,
     )
 }
 
@@ -314,14 +346,16 @@ mod tests {
             assert!(!view.Value.is_null());
             std::ptr::copy_nonoverlapping(data.as_ptr(), view.Value.cast::<u8>(), data.len());
             UnmapViewOfFile(view).unwrap();
-            assert!(read_mapping(mapping, mutex).is_none());
+            assert!(read_mapping(mapping, mutex, None).is_none());
             let guard = CreateMutexW(None, false, mutex).unwrap();
-            let snapshot = read_mapping(mapping, mutex).unwrap();
+            let snapshot = read_mapping(mapping, mutex, None).unwrap();
+            assert!(read_mapping(mapping, mutex, Some(snapshot.timestamp)).is_none());
+            assert!(read_mapping(mapping, mutex, Some(snapshot.timestamp - 1)).is_some());
             CloseHandle(guard).unwrap();
             CloseHandle(file).unwrap();
             assert_eq!(snapshot.cpu.unwrap().degrees, 62);
             assert_eq!(snapshot.gpu.unwrap().mhz, Some(1350));
-            assert!(read_mapping(mapping, mutex).is_none());
+            assert!(read_mapping(mapping, mutex, None).is_none());
         }
     }
 
@@ -340,7 +374,12 @@ mod tests {
             assert_eq!(parse(&b, 101).unwrap().cpu.unwrap().degrees, 90);
             b[start + 3 * rs + 4] = 2;
             assert_eq!(parse(&b, 101).unwrap().cpu.unwrap().degrees, 90);
-            for name in ["Core Distance to TjMAX", "CPU Thermal Limit", "VRM", "Margin"] {
+            for name in [
+                "Core Distance to TjMAX",
+                "CPU Thermal Limit",
+                "VRM",
+                "Margin",
+            ] {
                 let row = &mut b[start + 3 * rs..][..rs];
                 row[12..140].fill(0);
                 row[12..12 + name.len()].copy_from_slice(name.as_bytes());
@@ -376,6 +415,21 @@ mod tests {
                 assert_eq!(parse(&b, 101).unwrap().gpu.unwrap().fan_rpm, None);
             }
         }
+    }
+
+    #[test]
+    fn unavailable_power_does_not_change_gpu_identity() {
+        let mut b = fixture(2);
+        let start = number(&b, 32) as usize;
+        let rs = number(&b, 36) as usize;
+        // GPU #1 has a power reading, GPU #0 does not. Both have a core reading.
+        b.copy_within(start + 2 * rs..start + 3 * rs, start + 3 * rs);
+        b[start + 3 * rs + 4] = 2;
+        let before = parse(&b, 101).unwrap().gpu.unwrap();
+        b[start + 4 * rs] = 0;
+        let after = parse(&b, 101).unwrap().gpu.unwrap();
+        assert_eq!(before.id, [1, 0]);
+        assert_eq!(before, after);
     }
 
     #[test]

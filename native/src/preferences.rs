@@ -130,22 +130,23 @@ pub unsafe fn saved_profiles() -> Vec<(Vec<u16>, Vec<u8>)> {
     snapshot().map(|b| b.profiles).unwrap_or_default()
 }
 
-unsafe fn snapshot() -> Result<Backup> {
-    let mut backup = Backup {
-        cards: dword(CARDS, 0x3FFE1FFF)?,
-        preset: read_preset()?,
-        waves: dword(WAVES, 1)? != 0,
-        profiles: Vec::new(),
-    };
+pub(super) fn same_name(a: &[u16], b: &[u16]) -> bool {
+    unsafe { CompareStringOrdinal(a, b, true) == CSTR_EQUAL }
+}
+
+// Enumerate names separately so imports can check capacity even when
+// replacing an unreadable old profile. The callback receives a terminated name.
+unsafe fn visit_profiles(mut visit: impl FnMut(HKEY, &[u16], u32) -> Result<()>) -> Result<()> {
     let mut key = HKEY::default();
     match RegOpenKeyExW(HKEY_CURRENT_USER, PROFILES, 0, KEY_QUERY_VALUE, &mut key) {
-        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => return Ok(backup),
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => return Ok(()),
         ERROR_SUCCESS => (),
         _ => return Err(READ),
     }
     let key = Key(key);
     let mut name = vec![0u16; MAX_NAME + 1];
     let mut size = MAGIC.len() + 16;
+    let mut profiles = 0;
     for i in 0.. {
         let mut count = name.len() as u32;
         let mut kind = 0;
@@ -167,16 +168,30 @@ unsafe fn snapshot() -> Result<Backup> {
         if count == 0 || kind != REG_BINARY.0 {
             continue;
         }
-        if len as usize > LIMIT || backup.profiles.len() >= MAX_PROFILES {
+        profiles += 1;
+        if len as usize > LIMIT || profiles > MAX_PROFILES {
             return Err(READ);
         }
         size += 8 + count as usize * 2 + len as usize;
         if size > LIMIT {
             return Err(READ);
         }
+        visit(key.0, &name[..=count as usize], len)?;
+    }
+    Ok(())
+}
+
+unsafe fn snapshot() -> Result<Backup> {
+    let mut backup = Backup {
+        cards: dword(CARDS, 0x3FFE1FFF)?,
+        preset: read_preset()?,
+        waves: dword(WAVES, 1)? != 0,
+        profiles: Vec::new(),
+    };
+    visit_profiles(|key, name, mut len| {
         let mut data = vec![0; len as usize];
         if RegGetValueW(
-            key.0,
+            key,
             None,
             PCWSTR(name.as_ptr()),
             RRF_RT_REG_BINARY,
@@ -191,8 +206,9 @@ unsafe fn snapshot() -> Result<Backup> {
         }
         backup
             .profiles
-            .push((name[..count as usize].to_vec(), data));
-    }
+            .push((name[..name.len() - 1].to_vec(), data));
+        Ok(())
+    })?;
     Ok(backup)
 }
 
@@ -277,12 +293,7 @@ fn decode(bytes: &[u8]) -> Result<Backup> {
             .chunks_exact(2)
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect();
-        if name.contains(&0)
-            || backup
-                .profiles
-                .iter()
-                .any(|(old, _)| unsafe { CompareStringOrdinal(old, &name, true) == CSTR_EQUAL })
-        {
+        if name.contains(&0) || backup.profiles.iter().any(|(old, _)| same_name(old, &name)) {
             return Err(INVALID);
         }
         let len = number(&mut input)? as usize;
@@ -298,11 +309,20 @@ fn decode(bytes: &[u8]) -> Result<Backup> {
     Ok(backup)
 }
 
+fn check_capacity(existing: usize, additions: usize) -> Result<()> {
+    if existing + additions > MAX_PROFILES {
+        Err("После импорта останется больше 128 профилей. Настройки не изменены.")
+    } else {
+        Ok(())
+    }
+}
+
 unsafe fn apply(mut backup: Backup) -> Result<()> {
     // Check for collisions with unrelated value types before the first write.
     dword(CARDS, 0x3FFE1FFF)?;
     dword(LEVELS, 0)?;
     dword(WAVES, 1)?;
+    let mut additions = 0;
     for (name, _) in &mut backup.profiles {
         name.push(0);
         let mut len = 0;
@@ -315,9 +335,19 @@ unsafe fn apply(mut backup: Backup) -> Result<()> {
             None,
             Some(&mut len),
         ) {
-            ERROR_SUCCESS | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => (),
+            ERROR_SUCCESS => (),
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => additions += 1,
             _ => return Err(READ),
         }
+    }
+    // A valid backup merged with local profiles must still be exportable.
+    if additions != 0 {
+        let mut existing = 0;
+        visit_profiles(|_, _, _| {
+            existing += 1;
+            Ok(())
+        })?;
+        check_capacity(existing, additions)?;
     }
     for (name, data) in backup.profiles {
         set(PROFILES, PCWSTR(name.as_ptr()), REG_BINARY, &data)?;
@@ -452,6 +482,13 @@ mod tests {
             .profiles
             .push(("multi:Экран\\abc".encode_utf16().collect(), data));
         assert!(decode(&encode(&backup)).is_err());
+    }
+
+    #[test]
+    fn merging_profiles_preserves_export_capacity() {
+        assert!(check_capacity(MAX_PROFILES, 0).is_ok());
+        assert!(check_capacity(MAX_PROFILES - 2, 2).is_ok());
+        assert!(check_capacity(MAX_PROFILES - 2, 3).is_err());
     }
 
     #[test]

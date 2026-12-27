@@ -1,4 +1,4 @@
-param([switch]$Designs,[switch]$Icons,[ValidateRange(0,3)][int]$Design=0)
+param([switch]$Designs,[switch]$Icons,[ValidateRange(0,7)][int]$Design=0)
 $ErrorActionPreference='Stop'
 Add-Type @'
 using System;

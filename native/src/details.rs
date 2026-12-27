@@ -4,10 +4,7 @@ use std::time::{Duration, Instant};
 use windows::core::{s, w};
 use windows::Win32::{
     Foundation::{FreeLibrary, FILETIME, HANDLE, NO_ERROR},
-    NetworkManagement::{
-        IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2},
-        Ndis::IfOperStatusUp,
-    },
+    NetworkManagement::{IpHelper::MIB_IF_ROW2, Ndis::IfOperStatusUp},
     System::{
         LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
         Performance::{
@@ -343,7 +340,8 @@ pub fn gpu() -> String {
             }
         }
         let mut rates = [0u32; 2]; // nvmlUtilization_t: gpu, memory
-        let load = (api.load.is_some_and(|f| f(device, rates.as_mut_ptr()) == 0) && rates[0] <= 100)
+        let load = (api.load.is_some_and(|f| f(device, rates.as_mut_ptr()) == 0)
+            && rates[0] <= 100)
             .then_some(rates[0]);
         let rpm = api.fan_count.zip(api.fan_rpm).and_then(|(count, read)| {
             let mut fans = 0;
@@ -379,34 +377,11 @@ pub fn gpu() -> String {
     lines.join("\n")
 }
 
-fn interfaces(read: impl FnOnce(&[MIB_IF_ROW2]) -> String) -> String {
-    let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
-    unsafe {
-        if GetIfTable2(&mut table) != NO_ERROR || table.is_null() {
-            return String::new();
-        }
-        let rows = std::slice::from_raw_parts(
-            std::ptr::addr_of!((*table).Table).cast::<MIB_IF_ROW2>(),
-            (*table).NumEntries as usize,
-        );
-        let result = read(rows);
-        FreeMibTable(table.cast());
-        result
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Traffic {
     luid: u64,
     received: u64,
     sent: u64,
-}
-
-fn physical(row: &MIB_IF_ROW2) -> bool {
-    // HardwareInterface is bit 0; FilterInterface is bit 1.
-    row.OperStatus == IfOperStatusUp
-        && row.InterfaceAndOperStatusFlags._bitfield & 3 == 1
-        && !crate::status::active_vpn(row)
 }
 
 fn busiest(current: &[Traffic], old: &[Traffic]) -> Option<(u64, u64)> {
@@ -431,61 +406,134 @@ fn speed(bytes: u64, seconds: f64) -> String {
     }
 }
 
-type Rates = (Instant, u64, u64);
-static RATES: Mutex<Option<Rates>> = Mutex::new(None);
-static LAST: Samples<Vec<Traffic>> = Samples::new();
+#[derive(PartialEq, Eq)]
+struct Tunnel {
+    luid: u64,
+    alias: String,
+    description: String,
+}
+
+impl Tunnel {
+    fn label(&self) -> String {
+        let adapter = if self.alias.is_empty() {
+            &self.description
+        } else {
+            &self.alias
+        };
+        match client(&self.alias, &self.description) {
+            Some(name) if !adapter.eq_ignore_ascii_case(name) => {
+                format!("Адаптер: {adapter}\nКлиент: {name}")
+            }
+            _ => format!("Адаптер: {adapter}"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct NetworkSample {
+    physical: Vec<Traffic>,
+    tunnels: Vec<Tunnel>,
+}
+
+impl NetworkSample {
+    fn read(rows: &[MIB_IF_ROW2]) -> Self {
+        let mut sample = Self::default();
+        for row in rows.iter().filter(|row| row.OperStatus == IfOperStatusUp) {
+            let luid = unsafe { row.InterfaceLuid.Value };
+            if crate::status::active_vpn(row) {
+                sample.tunnels.push(Tunnel {
+                    luid,
+                    alias: text(&row.Alias),
+                    description: text(&row.Description),
+                });
+            } else if row.InterfaceAndOperStatusFlags._bitfield & 3 == 1 {
+                // HardwareInterface is bit 0; FilterInterface is bit 1.
+                sample.physical.push(Traffic {
+                    luid,
+                    received: row.InOctets,
+                    sent: row.OutOctets,
+                });
+            }
+        }
+        // IP Helper can enumerate the same set of adapters in any order.
+        sample.physical.sort_unstable_by_key(|row| row.luid);
+        sample.tunnels.sort_unstable_by_key(|row| row.luid);
+        sample
+    }
+
+    fn same_route(&self, old: &Self) -> bool {
+        self.tunnels == old.tunnels
+            && self
+                .physical
+                .iter()
+                .map(|t| t.luid)
+                .eq(old.physical.iter().map(|t| t.luid))
+    }
+}
+
+struct Network {
+    at: Instant,
+    sample: NetworkSample,
+    rates: Option<(u64, u64)>,
+    vpn: String,
+}
+
+static NETWORK: Mutex<Option<Network>> = Mutex::new(None);
 
 pub fn reset_traffic() {
-    if let Ok(mut last) = LAST.0.lock() {
+    if let Ok(mut last) = NETWORK.lock() {
         *last = None;
-    }
-    if let Ok(mut rates) = RATES.lock() {
-        *rates = None;
     }
     crate::history::clear(crate::history::Series::Traffic);
     crate::probe::invalidate();
 }
 
-pub fn traffic(rows: &[MIB_IF_ROW2]) {
-    let current: Vec<_> = rows
-        .iter()
-        .filter(|row| physical(row))
-        .map(|row| Traffic {
-            luid: unsafe { row.InterfaceLuid.Value },
-            received: row.InOctets,
-            sent: row.OutOctets,
-        })
-        .collect();
-    let rates = LAST.update(current.clone()).and_then(|(old, dt)| {
-        if old.len() != current.len()
-            || old
-                .iter()
-                .any(|o| !current.iter().any(|c| c.luid == o.luid))
-        {
-            crate::probe::invalidate();
-            crate::history::clear(crate::history::Series::Traffic);
+// One IP Helper snapshot feeds the VPN card, its tooltip and both traffic
+// counters. An always-on VPN can change adapters without ever reporting "off".
+pub fn traffic(rows: &[MIB_IF_ROW2]) -> bool {
+    let sample = NetworkSample::read(rows);
+    let active = !sample.tunnels.is_empty();
+    if let Ok(mut last) = NETWORK.lock() {
+        let at = Instant::now();
+        let mut rates = None;
+        let mut vpn = String::new();
+        if let Some(old) = last.take() {
+            let dt = at.duration_since(old.at).as_secs_f64();
+            if dt > 3.0 || !sample.same_route(&old.sample) {
+                crate::probe::invalidate();
+                crate::history::clear(crate::history::Series::Traffic);
+            } else {
+                vpn = old.vpn;
+                if dt >= 0.25 {
+                    if let Some((rx, tx)) = busiest(&sample.physical, &old.sample.physical) {
+                        let rate = |bytes: u64| (bytes as f64 / dt).round() as u64;
+                        let (rx, tx) = (rate(rx), rate(tx));
+                        crate::history::add(crate::history::Series::Traffic, [rx, tx]);
+                        rates = Some((rx, tx));
+                    }
+                }
+            }
         }
-        if dt < 0.25 {
-            return None;
+        if active && vpn.is_empty() {
+            vpn = sample.tunnels[0].label();
         }
-        let (rx, tx) = busiest(&current, &old)?;
-        let rate = |bytes: u64| (bytes as f64 / dt).round() as u64;
-        let (rx, tx) = (rate(rx), rate(tx));
-        crate::history::add(crate::history::Series::Traffic, [rx, tx]);
-        Some((Instant::now(), rx, tx))
-    });
-    if let Ok(mut last) = RATES.lock() {
-        *last = rates;
+        *last = Some(Network {
+            at,
+            sample,
+            rates,
+            vpn,
+        });
     }
+    active
 }
 
 pub fn internet() -> String {
-    let Some((_, rx, tx)) = RATES
-        .lock()
-        .ok()
-        .and_then(|r| *r)
-        .filter(|(at, _, _)| at.elapsed() < Duration::from_secs(3))
-    else {
+    let Some((rx, tx)) = NETWORK.lock().ok().and_then(|last| {
+        let state = last.as_ref()?;
+        (state.at.elapsed() < Duration::from_secs(3))
+            .then_some(state.rates)
+            .flatten()
+    }) else {
         return String::new();
     };
     format!("Загрузка: {}\nОтдача: {}", speed(rx, 1.0), speed(tx, 1.0)).replace('.', ",")
@@ -530,24 +578,15 @@ fn client(alias: &str, description: &str) -> Option<&'static str> {
 }
 
 pub fn vpn() -> String {
-    interfaces(|rows| {
-        let Some(row) = rows.iter().find(|row| crate::status::active_vpn(row)) else {
-            return String::new();
-        };
-        let alias = text(&row.Alias);
-        let description = text(&row.Description);
-        let adapter = if alias.is_empty() {
-            &description
-        } else {
-            &alias
-        };
-        match client(&alias, &description) {
-            Some(name) if !adapter.eq_ignore_ascii_case(name) => {
-                format!("Адаптер: {adapter}\nКлиент: {name}")
-            }
-            _ => format!("Адаптер: {adapter}"),
-        }
-    })
+    NETWORK
+        .lock()
+        .ok()
+        .and_then(|last| {
+            last.as_ref()
+                .filter(|s| s.at.elapsed() < Duration::from_secs(3))
+                .map(|s| s.vpn.clone())
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -561,7 +600,11 @@ mod tests {
         let sample = |info: &mut FanSpeedInfo| {
             assert_eq!(info.version, 0x0100000c);
             info.speed = [0, 1700, 2300, 1600, 31000, 2700][info.fan as usize];
-            if info.fan == 5 { 3 } else { 0 }
+            if info.fan == 5 {
+                3
+            } else {
+                0
+            }
         };
         assert_eq!(fastest_fan(1, sample), Some(0));
         assert_eq!(fastest_fan(6, sample), Some(2300));
@@ -610,16 +653,37 @@ mod tests {
     }
 
     #[test]
+    fn switching_between_live_vpns_changes_the_route_but_reordering_does_not() {
+        let mut lan = MIB_IF_ROW2::default();
+        lan.OperStatus = IfOperStatusUp;
+        lan.InterfaceAndOperStatusFlags._bitfield = 1;
+        lan.InterfaceLuid.Value = 10;
+        let mut tunnel = lan;
+        tunnel.InterfaceLuid.Value = 11;
+        for (dst, ch) in tunnel.Alias.iter_mut().zip("Happ-TUN".encode_utf16()) {
+            *dst = ch;
+        }
+        let first = NetworkSample::read(&[lan, tunnel]);
+        assert_eq!(first.tunnels.len(), 1);
+        assert!(first.tunnels[0].label().contains("Happ-TUN"));
+        lan.InOctets = 10;
+        assert!(first.same_route(&NetworkSample::read(&[tunnel, lan])));
+        tunnel.InterfaceLuid.Value = 12;
+        assert!(!first.same_route(&NetworkSample::read(&[lan, tunnel])));
+        assert!(!first.same_route(&NetworkSample::read(&[lan])));
+    }
+
+    #[test]
     fn vpn_is_excluded_even_with_hardware_flag() {
         let mut row = MIB_IF_ROW2::default();
         row.OperStatus = IfOperStatusUp;
-        assert!(!physical(&row));
+        assert!(NetworkSample::read(&[row]).physical.is_empty());
         row.InterfaceAndOperStatusFlags._bitfield = 1;
-        assert!(physical(&row));
+        assert_eq!(NetworkSample::read(&[row]).physical.len(), 1);
         for (dst, ch) in row.Alias.iter_mut().zip("Happ-TUN".encode_utf16()) {
             *dst = ch;
         }
-        assert!(!physical(&row));
+        assert!(NetworkSample::read(&[row]).physical.is_empty());
         assert_eq!(client(&text(&row.Alias), "Wintun"), Some("Happ"));
         assert_eq!(client("Office", "Wintun"), None);
     }

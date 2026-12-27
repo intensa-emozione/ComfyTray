@@ -20,7 +20,7 @@ use windows::Win32::{
     },
 };
 
-pub fn language() -> Option<String> {
+pub fn language_id() -> Option<u32> {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.0.is_null() {
@@ -32,12 +32,26 @@ pub fn language() -> Option<String> {
         }
         // The low word of HKL is the language ID; use the default sort order.
         let locale = GetKeyboardLayout(thread).0 as u32 & 0xffff;
-        let mut code = [0u16; 3];
-        if locale == 0 || GetLocaleInfoW(locale, LOCALE_SISO639LANGNAME, Some(&mut code)) != 3 {
-            return None;
-        }
-        Some(String::from_utf16(&code[..2]).ok()?.to_ascii_uppercase())
+        (locale != 0).then_some(locale)
     }
+}
+
+pub fn language(locale: u32) -> Option<String> {
+    // ISO 639 codes may contain three letters. The returned length includes NUL.
+    let mut code = [0u16; 4];
+    let len = unsafe { GetLocaleInfoW(locale, LOCALE_SISO639LANGNAME, Some(&mut code)) };
+    if !(3..=4).contains(&len) {
+        return None;
+    }
+    let mut name = String::from_utf16(&code[..len as usize - 1]).ok()?;
+    name.make_ascii_uppercase();
+    Some(name)
+}
+
+#[test]
+fn language_accepts_iso_codes_of_two_and_three_letters() {
+    assert_eq!(language(0x0409).as_deref(), Some("EN"));
+    assert_eq!(language(0x0464).as_deref(), Some("FIL"));
 }
 
 /// The calling thread must already have initialized COM.
@@ -62,6 +76,7 @@ pub fn vpn() -> Option<bool> {
     let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
     unsafe {
         if GetIfTable2(&mut table) != NO_ERROR || table.is_null() {
+            crate::details::reset_traffic();
             return tunnel_up(w!("quattro-tun")).filter(|up| *up);
         }
         // Table is a variable-length array owned by IP Helper.
@@ -69,8 +84,7 @@ pub fn vpn() -> Option<bool> {
             std::ptr::addr_of!((*table).Table).cast::<MIB_IF_ROW2>(),
             (*table).NumEntries as usize,
         );
-        let active = rows.iter().any(active_vpn);
-        crate::details::traffic(rows);
+        let active = crate::details::traffic(rows);
         FreeMibTable(table.cast());
         Some(active)
     }
@@ -82,7 +96,9 @@ pub(crate) fn active_vpn(row: &MIB_IF_ROW2) -> bool {
     }
     let text = |s: &[u16]| {
         let end = s.iter().position(|&ch| ch == 0).unwrap_or(s.len());
-        String::from_utf16_lossy(&s[..end]).to_ascii_lowercase()
+        let mut value = String::from_utf16_lossy(&s[..end]);
+        value.make_ascii_lowercase();
+        value
     };
     vpn_adapter(&text(&row.Alias), &text(&row.Description))
 }

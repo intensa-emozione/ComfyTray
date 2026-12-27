@@ -4,7 +4,7 @@ use windows::Win32::System::{Com::*, SystemInformation::GetLocalTime};
 pub const MIRROR_CLASS: PCWSTR = w!("ComfyTray.Secondary");
 pub const SENSORS_UPDATED: u32 = WM_APP + 2;
 const NETWORK_INTERVAL: Duration = Duration::from_secs(1);
-thread_local! { static LANGUAGE: RefCell<String> = RefCell::new("—".into()); }
+thread_local! { static LANGUAGE: RefCell<(u32, String)> = RefCell::new((0, "—".into())); }
 static NETWORK: Mutex<(Option<bool>, Option<bool>)> = Mutex::new((None, None));
 pub const CPU_SAMPLE: u32 = WM_APP + 3;
 pub const GPU_SAMPLE: u32 = WM_APP + 4;
@@ -12,21 +12,62 @@ type Sample = Option<(i32, Instant)>;
 thread_local! {
     static CPU: RefCell<Sample> = const { RefCell::new(None) };
     static CPU_POWER: RefCell<Sample> = const { RefCell::new(None) };
-    static EXTERNAL_GPU: RefCell<Option<GpuSample>> = const { RefCell::new(None) };
     static RECORDED: std::cell::Cell<Option<(Instant,u8,[u32;2])>> = const { std::cell::Cell::new(None) };
     static LAST_CPU: std::cell::Cell<Option<(Instant,bool)>> = const { std::cell::Cell::new(None) };
 }
 type GpuSample = (i32, gpu::Source, Instant);
-static GPU: Mutex<Option<GpuSample>> = Mutex::new(None);
-static SHARED: Mutex<Option<(hwinfo::Snapshot, Instant)>> = Mutex::new(None);
-
-fn fallback() -> Option<(hwinfo::Snapshot, Instant)> {
-    SHARED
-        .lock()
-        .ok()
-        .and_then(|slot| *slot)
-        .filter(|(_, at)| at.elapsed() < Duration::from_secs(10))
+#[derive(Default)]
+struct Readings {
+    epoch: u64,
+    gpu: Option<GpuSample>,
+    external: Option<GpuSample>,
+    shared: Option<(hwinfo::Snapshot, Instant)>,
 }
+
+impl Readings {
+    fn reset(&mut self) {
+        *self = Self {
+            epoch: self.epoch.wrapping_add(1),
+            ..Self::default()
+        };
+    }
+
+    fn fallback(&self) -> Option<(hwinfo::Snapshot, Instant)> {
+        self.shared
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(10))
+    }
+
+    fn poll_wddm(&self) -> bool {
+        // A fresh hardware helper outranks WDDM. Restart fallback polling
+        // two intervals before the helper's ten-second expiry.
+        self.external
+            .is_none_or(|s| s.2.elapsed() >= Duration::from_secs(6))
+    }
+
+    fn publish(
+        &mut self,
+        epoch: u64,
+        gpu: Option<GpuSample>,
+        shared: Option<(hwinfo::Snapshot, Instant)>,
+    ) -> bool {
+        // A driver call started before suspend may return after resume.
+        if self.epoch != epoch {
+            return false;
+        }
+        self.gpu = gpu;
+        if shared.is_some() {
+            self.shared = shared;
+        }
+        true
+    }
+}
+
+static THERMAL: Mutex<Readings> = Mutex::new(Readings {
+    epoch: 0,
+    gpu: None,
+    external: None,
+    shared: None,
+});
 
 fn selected_cpu() -> Option<(i32, Instant, Option<hwinfo::Chip>)> {
     if let Some((t, at)) = CPU
@@ -35,7 +76,7 @@ fn selected_cpu() -> Option<(i32, Instant, Option<hwinfo::Chip>)> {
     {
         return Some((t, at, None));
     }
-    let (snapshot, at) = fallback()?;
+    let (snapshot, at) = THERMAL.lock().ok()?.fallback()?;
     let chip = snapshot.cpu?;
     Some((chip.degrees, at, Some(chip)))
 }
@@ -43,14 +84,9 @@ fn selected_cpu() -> Option<(i32, Instant, Option<hwinfo::Chip>)> {
 pub fn resume() {
     CPU.with(|s| s.replace(None));
     CPU_POWER.with(|s| s.replace(None));
-    EXTERNAL_GPU.with(|s| s.replace(None));
-    RECORDED.with(|s| s.set(None));
-    LAST_CPU.with(|s| s.set(None));
-    if let Ok(mut shared) = SHARED.lock() {
-        *shared = None;
-    }
-    if let Ok(mut gpu) = GPU.lock() {
-        *gpu = None;
+    // Keep source identities so a different device resets its launch peak.
+    if let Ok(mut readings) = THERMAL.lock() {
+        readings.reset();
     }
     if let Ok(mut net) = NETWORK.lock() {
         *net = (None, None);
@@ -62,12 +98,13 @@ pub fn resume() {
 
 fn selected_gpu() -> Option<GpuSample> {
     let valid = |s: &GpuSample| s.2.elapsed() < Duration::from_secs(10);
-    let native = GPU.lock().ok().and_then(|s| *s).filter(valid);
-    let external = EXTERNAL_GPU.with(|s| *s.borrow()).filter(valid);
+    let readings = THERMAL.lock().ok()?;
+    let native = readings.gpu.filter(valid);
+    let external = readings.external.filter(valid);
     match native {
         Some((_, gpu::Source::Nvidia, _)) => native,
         _ => external.or(native).or_else(|| {
-            let (snapshot, at) = fallback()?;
+            let (snapshot, at) = readings.fallback()?;
             let chip = snapshot.gpu?;
             Some((chip.degrees, gpu::Source::Hwinfo(chip), at))
         }),
@@ -95,7 +132,7 @@ fn live_poll_cadence() {
         }
     }
     assert_eq!(NETWORK_INTERVAL, Duration::from_secs(1));
-    let gpu = thread::spawn(|| measure(poll::TEMPERATURE, 4, || gpu::temperature().is_some()));
+    let gpu = thread::spawn(|| measure(poll::TEMPERATURE, 4, || gpu::temperature(true).is_some()));
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
     }
@@ -125,23 +162,37 @@ pub unsafe fn watch(hwnd: HWND) {
     };
     thread::spawn(move || {
         poll::run(poll::TEMPERATURE, || {
-            let reading = gpu::temperature().map(|(temp, source)| (temp, source, Instant::now()));
-            if let Ok(mut gpu) = GPU.lock() {
-                *gpu = reading;
-            }
-            if let Some(snapshot) = hwinfo::read() {
-                if let Ok(mut slot) = SHARED.lock() {
-                    if slot.is_none_or(|(old, _)| old.timestamp != snapshot.timestamp) {
-                        let age = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs()
-                            .saturating_sub(snapshot.timestamp);
-                        if age < 10 {
-                            *slot = Some((snapshot, Instant::now() - Duration::from_secs(age)));
-                        }
-                    }
+            let (epoch, previous, allow_wddm) = {
+                let Ok(state) = THERMAL.lock() else {
+                    return false;
+                };
+                (
+                    state.epoch,
+                    state.shared.map(|s| s.0.timestamp),
+                    state.poll_wddm(),
+                )
+            };
+            let reading =
+                gpu::temperature(allow_wddm).map(|(temp, source)| (temp, source, Instant::now()));
+            let shared = hwinfo::read(previous).and_then(|snapshot| {
+                let age = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_secs()
+                    .checked_sub(snapshot.timestamp)?;
+                if age >= 10 {
+                    return None;
                 }
+                Some((
+                    snapshot,
+                    Instant::now().checked_sub(Duration::from_secs(age))?,
+                ))
+            });
+            if !THERMAL
+                .lock()
+                .is_ok_and(|mut s| s.publish(epoch, reading, shared))
+            {
+                return true;
             }
             notify()
         });
@@ -181,8 +232,10 @@ pub fn sample(msg: u32, value: usize, extra: isize) -> bool {
         CPU_POWER.with(|s| s.replace(power));
         CPU.with(|s| s.replace(Some((value as i32, now))));
     } else {
-        EXTERNAL_GPU
-            .with(|s| s.replace(Some((value as i32, gpu::Source::Sensor(extra as u64), now))));
+        let Ok(mut readings) = THERMAL.lock() else {
+            return false;
+        };
+        readings.external = Some((value as i32, gpu::Source::Sensor(extra as u64), now));
     }
     true
 }
@@ -248,7 +301,19 @@ pub fn add_temperatures(items: &mut Vec<Item>) {
 }
 
 pub unsafe fn language_changed() -> bool {
-    status::language().is_some_and(|new| LANGUAGE.with(|l| l.replace(new.clone()) != new))
+    let Some(locale) = status::language_id() else {
+        return false;
+    };
+    LANGUAGE.with(|slot| {
+        let mut last = slot.borrow_mut();
+        if last.0 == locale {
+            return false;
+        }
+        let name = status::language(locale).unwrap_or_else(|| "—".into());
+        let changed = name != last.1;
+        *last = (locale, name);
+        changed
+    })
 }
 
 pub unsafe fn items() -> Vec<Item> {
@@ -269,7 +334,7 @@ pub unsafe fn items() -> Vec<Item> {
     items.push(("VPN".into(), tunnel.into(), Accent::Vpn(vpn)));
     items.push((
         String::new(),
-        LANGUAGE.with(|l| l.borrow().clone()),
+        LANGUAGE.with(|l| l.borrow().1.clone()),
         Accent::Language,
     ));
     let time = GetLocalTime();
@@ -290,34 +355,54 @@ pub unsafe fn schedule_clock(hwnd: HWND) {
     );
 }
 
+#[cfg(test)]
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[test]
+fn readings_started_before_resume_are_discarded() {
+    let mut readings = Readings::default();
+    let epoch = readings.epoch;
+    let now = Instant::now();
+    let native = Some((60, gpu::Source::Nvidia, now));
+    assert!(readings.publish(epoch, native, None));
+    readings.reset();
+    assert!(!readings.publish(epoch, native, Some((hwinfo::Snapshot::default(), now))));
+    assert!(readings.gpu.is_none() && readings.fallback().is_none());
+    assert!(readings.poll_wddm());
+    readings.external = Some((55, gpu::Source::Sensor(0), now));
+    assert!(!readings.poll_wddm());
+    readings.external = Some((55, gpu::Source::Sensor(0), now - Duration::from_secs(7)));
+    assert!(readings.poll_wddm());
+}
+
 #[test]
 fn temperatures_expire_and_native_gpu_wins() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    resume();
     let mut items = Vec::new();
     assert!(!sample(CPU_SAMPLE, 0, 0));
     assert!(sample(GPU_SAMPLE, 54, 0));
-    *GPU.lock().unwrap() = Some((63, gpu::Source::Nvidia, Instant::now()));
+    THERMAL.lock().unwrap().gpu = Some((63, gpu::Source::Nvidia, Instant::now()));
     add_temperatures(&mut items);
     assert_eq!(items[0].2, Accent::Gpu(Some(63)));
-    *GPU.lock().unwrap() = None;
+    THERMAL.lock().unwrap().gpu = None;
     items.clear();
     add_temperatures(&mut items);
     assert_eq!(items[0].2, Accent::Gpu(Some(54)));
-    *GPU.lock().unwrap() = Some((55, gpu::Source::Wddm(Default::default()), Instant::now()));
+    THERMAL.lock().unwrap().gpu = Some((55, gpu::Source::Wddm(Default::default()), Instant::now()));
     assert_eq!(gpu_source(), Some(gpu::Source::Sensor(0)));
-    *GPU.lock().unwrap() = Some((
+    THERMAL.lock().unwrap().gpu = Some((
         63,
         gpu::Source::Nvidia,
         Instant::now() - Duration::from_secs(11),
     ));
     assert_eq!(gpu_source(), Some(gpu::Source::Sensor(0)));
-    *GPU.lock().unwrap() = None;
-    EXTERNAL_GPU.with(|s| {
-        s.replace(Some((
-            54,
-            gpu::Source::Sensor(0),
-            Instant::now() - Duration::from_secs(10),
-        )))
-    });
+    THERMAL.lock().unwrap().gpu = None;
+    THERMAL.lock().unwrap().external = Some((
+        54,
+        gpu::Source::Sensor(0),
+        Instant::now() - Duration::from_secs(10),
+    ));
     items.clear();
     add_temperatures(&mut items);
     assert!(items.is_empty());
@@ -325,6 +410,7 @@ fn temperatures_expire_and_native_gpu_wins() {
 
 #[test]
 fn shared_sensors_fill_gaps_without_overriding_native_readings() {
+    let _guard = TEST_LOCK.lock().unwrap();
     resume();
     let cpu = hwinfo::Chip {
         degrees: 53,
@@ -340,7 +426,7 @@ fn shared_sensors_fill_gaps_without_overriding_native_readings() {
         gpu: Some(gpu),
         timestamp: 100,
     };
-    *SHARED.lock().unwrap() = Some((snapshot, Instant::now()));
+    THERMAL.lock().unwrap().shared = Some((snapshot, Instant::now()));
     assert_eq!(selected_cpu().unwrap().0, 53);
     assert_eq!(cpu_deciwatts(), Some(287));
     assert_eq!(gpu_source(), Some(gpu::Source::Hwinfo(gpu)));
@@ -352,13 +438,14 @@ fn shared_sensors_fill_gaps_without_overriding_native_readings() {
     assert_eq!(cpu_deciwatts(), None);
     assert_eq!(gpu_source(), Some(gpu::Source::Sensor(0)));
     resume();
-    *SHARED.lock().unwrap() = Some((snapshot, Instant::now() - Duration::from_secs(11)));
+    THERMAL.lock().unwrap().shared = Some((snapshot, Instant::now() - Duration::from_secs(11)));
     assert!(selected_cpu().is_none() && selected_gpu().is_none());
     resume();
 }
 
 #[test]
 fn power_expires_and_ignores_gpu_and_legacy_voltage() {
+    let _guard = TEST_LOCK.lock().unwrap();
     assert!(sample(CPU_SAMPLE, 65, -603));
     assert!(sample(GPU_SAMPLE, 52, -1245));
     assert_eq!(cpu_deciwatts(), Some(603));

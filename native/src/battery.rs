@@ -6,7 +6,10 @@ mod standard;
 mod usb;
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -37,6 +40,7 @@ const BT_CONNECTED: DEVPROPKEY = DEVPROPKEY {
 const MAX_LIST: u32 = 1024 * 1024; // UTF-16 code units
 const QUERY_TIMEOUT: Duration = Duration::from_millis(400);
 static POLL: Mutex<()> = Mutex::new(());
+static RESUME_EPOCH: AtomicUsize = AtomicUsize::new(0);
 static SOURCES: Mutex<Vec<Reading>> = Mutex::new(Vec::new());
 
 struct Reading {
@@ -94,6 +98,7 @@ impl Trend {
 
 pub fn resume() {
     if let Ok(mut sources) = SOURCES.lock() {
+        RESUME_EPOCH.fetch_add(1, Ordering::Relaxed);
         for r in &mut *sources {
             r.fresh = false;
             r.trend = Trend::new(r.trend.last, r.trend.level);
@@ -105,7 +110,7 @@ pub fn last_seen(name: &str, level: u8) -> Option<String> {
     let sources = SOURCES.lock().ok()?;
     let r = sources
         .iter()
-        .find(|r| r.name == name && r.trend.level == level)?;
+        .find(|r| r.name.eq_ignore_ascii_case(name) && r.trend.level == level)?;
     let t = r.time;
     let mut text = format!(
         "{}\nЗамер: {:02}.{:02}.{} в {:02}:{:02}:{:02}",
@@ -126,30 +131,60 @@ pub fn last_seen(name: &str, level: u8) -> Option<String> {
     Some(text)
 }
 
+// The panel stores a single level per case-insensitive device name. Resolve
+// conflicting samples before updating the tooltip and discharge history too.
+// Prefer a direct USB reply over a possibly cached Bluetooth property. Within
+// one transport preserve the highest value the old sorted panel would show.
+fn merge_levels(
+    readings: Vec<(String, u8)>,
+    bluetooth_count: usize,
+) -> Vec<(String, u8, &'static str)> {
+    let mut merged: Vec<(String, u8, &'static str)> = Vec::with_capacity(readings.len());
+    for (index, (name, level)) in readings.into_iter().enumerate() {
+        let source = if index < bluetooth_count {
+            "Bluetooth"
+        } else {
+            "USB"
+        };
+        if let Some(old) = merged.iter_mut().find(|r| r.0.eq_ignore_ascii_case(&name)) {
+            if old.2 != source || old.1 < level {
+                *old = (name, level, source);
+            }
+        } else {
+            merged.push((name, level, source));
+        }
+    }
+    merged
+}
+
 /// Returns available readings; unavailable, sleeping and unsupported devices are omitted.
 /// Call on a worker thread, not the window/message thread. Avoid frequent polling.
 pub fn readings() -> Vec<(String, u8)> {
     let Ok(_poll) = POLL.lock() else {
         return Vec::new();
     };
+    let epoch = RESUME_EPOCH.load(Ordering::Relaxed);
     let mut readings = bluetooth_readings();
     let bluetooth_count = readings.len();
     usb_readings(&mut readings);
+    let readings = merge_levels(readings, bluetooth_count);
     if let Ok(mut sources) = SOURCES.lock() {
+        // A slow device call can span sleep. Don't undo resume()'s invalidation
+        // or overwrite the saved panel levels with pre-sleep data.
+        if epoch != RESUME_EPOCH.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         let now = Instant::now();
         let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         for r in &mut *sources {
-            if !readings.iter().any(|(name, _)| name == &r.name) {
-                r.fresh = false;
-            }
+            r.fresh = false;
         }
-        for (index, (name, level)) in readings.iter().enumerate() {
-            let source = if index < bluetooth_count {
-                "Bluetooth"
-            } else {
-                "USB"
-            };
-            if let Some(r) = sources.iter_mut().find(|r| r.name == *name) {
+        for (name, level, source) in &readings {
+            let source = *source;
+            if let Some(r) = sources
+                .iter_mut()
+                .find(|r| r.name.eq_ignore_ascii_case(name))
+            {
                 if r.source != source {
                     r.trend = Trend::new(now, *level);
                 }
@@ -171,8 +206,11 @@ pub fn readings() -> Vec<(String, u8)> {
             }
         }
     }
+    let mut readings: Vec<_> = readings
+        .into_iter()
+        .map(|(name, pct, _)| (name, pct))
+        .collect();
     readings.sort_unstable();
-    readings.dedup();
     readings
 }
 
@@ -203,6 +241,15 @@ fn strings(list: &[u16]) -> impl Iterator<Item = &[u16]> {
         .take_while(|s| s.len() > 1 && s.last() == Some(&0))
 }
 
+// Filter the UTF-16 device list before allocating a String for every PnP node.
+// Prefixes here are uppercase ASCII, the API can return mixed-case IDs.
+fn starts_with_id(id: &[u16], prefix: &[u8]) -> bool {
+    id.len() >= prefix.len()
+        && id.iter().zip(prefix).all(|(&unit, &code)| {
+            unit == u16::from(code) || unit == u16::from(code.to_ascii_lowercase())
+        })
+}
+
 fn bluetooth_readings() -> Vec<(String, u8)> {
     let ids = list(
         |len| unsafe {
@@ -213,11 +260,15 @@ fn bluetooth_readings() -> Vec<(String, u8)> {
     let mut devices = HashMap::new();
     let mut ble_candidates = Vec::new();
     for id in strings(&ids) {
-        let id_string = String::from_utf16_lossy(&id[..id.len() - 1]).to_ascii_uppercase();
-        if !matches!(
-            id_string.split('\\').next(),
-            Some("BTHENUM" | "BTHLE" | "BTHLEDEVICE" | "HID")
-        ) {
+        if ![
+            b"BTHENUM\\".as_slice(),
+            b"BTHLE\\",
+            b"BTHLEDEVICE\\",
+            b"HID\\",
+        ]
+        .iter()
+        .any(|prefix| starts_with_id(id, prefix))
+        {
             continue;
         }
         let mut node = 0;
@@ -226,7 +277,7 @@ fn bluetooth_readings() -> Vec<(String, u8)> {
         {
             continue;
         }
-        if id_string.starts_with("BTHLE\\DEV_") && connected(node) == Some(true) {
+        if starts_with_id(id, b"BTHLE\\DEV_") && connected(node) == Some(true) {
             ble_candidates.push((node, id));
         }
         let Some(pct) = byte_property(node, &BT_BATTERY, DEVPROP_TYPE_BYTE) else {
@@ -235,7 +286,7 @@ fn bluetooth_readings() -> Vec<(String, u8)> {
         if pct > 100 || disconnected(node) {
             continue;
         }
-        let Some(root) = bluetooth_root(node, &id_string) else {
+        let Some(root) = bluetooth_root(node, id) else {
             continue;
         };
         if root != node && disconnected(root) {
@@ -270,8 +321,8 @@ fn is_bt_device(id: &str) -> bool {
     id.starts_with("BTHENUM\\DEV_") || id.starts_with("BTHLE\\DEV_")
 }
 
-fn bluetooth_root(mut node: u32, id: &str) -> Option<u32> {
-    if is_bt_device(id) {
+fn bluetooth_root(mut node: u32, id: &[u16]) -> Option<u32> {
+    if starts_with_id(id, b"BTHLE\\DEV_") || starts_with_id(id, b"BTHENUM\\DEV_") {
         return Some(node);
     }
     // A service or HID collection must belong to a Bluetooth peripheral.
@@ -373,14 +424,6 @@ impl Handle {
         }
         .ok()
         .map(Self)
-    }
-
-    fn caps(&self) -> Option<HIDP_CAPS> {
-        self.with_preparsed(|pp| unsafe {
-            let mut caps = HIDP_CAPS::default();
-            let status = HidP_GetCaps(pp, &mut caps);
-            (status == HIDP_STATUS_SUCCESS).then_some(caps)
-        })
     }
 
     fn with_preparsed<T>(&self, read: impl FnOnce(PHIDP_PREPARSED_DATA) -> Option<T>) -> Option<T> {
@@ -547,7 +590,8 @@ fn usb_readings(out: &mut Vec<(String, u8)>) {
     );
     let mut additional = HashMap::<String, (u8, bool)>::new();
     for raw in strings(&paths) {
-        let path_string = String::from_utf16_lossy(raw).to_ascii_lowercase();
+        let mut path_string = String::from_utf16_lossy(raw);
+        path_string.make_ascii_lowercase();
         let Some((vendor, product, interface)) = usb_ids(&path_string) else {
             continue;
         };
@@ -564,8 +608,24 @@ fn usb_readings(out: &mut Vec<(String, u8)>) {
         {
             continue;
         }
-        let Some(caps) = meta.caps() else { continue };
-        let kind = receiver(attrs.VendorID, attrs.ProductID, &caps);
+        // Inspect each HID descriptor only once, including generic devices
+        // where Battery Strength is obtained from the same parsed descriptor.
+        let Some((caps, kind)) = meta.with_preparsed(|data| {
+            let mut caps = HIDP_CAPS::default();
+            if unsafe { HidP_GetCaps(data, &mut caps) } != HIDP_STATUS_SUCCESS {
+                return None;
+            }
+            let kind = receiver(vendor, product, &caps);
+            if kind.is_none() && !usb::known(vendor, product) {
+                if let Some((name, pct)) = standard::read(&meta, &caps, data) {
+                    additional.entry(name).or_insert((pct, false));
+                }
+                return None;
+            }
+            Some((caps, kind))
+        }) else {
+            continue;
+        };
         if let Some(Receiver::Hidpp(slots)) = kind {
             if let Some(h) = Handle::open(path, GENERIC_READ.0 | GENERIC_WRITE.0) {
                 hidpp::read(&h, slots, out);
@@ -591,15 +651,15 @@ fn usb_readings(out: &mut Vec<(String, u8)>) {
             if let Some(pct) = rongyuan_keyboard_battery(&meta, caps.FeatureReportByteLength) {
                 out.push(("Wireless keyboard".into(), pct));
             }
-        } else if usb::known(vendor, product) {
-            if let Some((name, pct, cable)) = usb::read(path, &meta, vendor, product, interface, &caps) {
+        } else {
+            if let Some((name, pct, cable)) =
+                usb::read(path, &meta, vendor, product, interface, &caps)
+            {
                 let entry = additional.entry(name).or_insert((pct, cable));
                 if cable && !entry.1 {
                     *entry = (pct, true);
                 }
             }
-        } else if let Some((name, pct)) = standard::read(&meta, &caps) {
-            additional.entry(name).or_insert((pct, false));
         }
     }
     out.extend(additional.into_iter().map(|(name, (pct, _))| (name, pct)));
@@ -750,11 +810,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn one_sample_per_device_for_history_and_display() {
+        let input = vec![
+            ("Headset".into(), 98),
+            ("Mouse".into(), 30),
+            ("MOUSE".into(), 15),
+            ("headset".into(), 42),
+            ("Keyboard".into(), 80),
+        ];
+        assert_eq!(
+            merge_levels(input, 3),
+            vec![
+                ("headset".into(), 42, "USB"),
+                ("Mouse".into(), 30, "Bluetooth"),
+                ("Keyboard".into(), 80, "USB"),
+            ]
+        );
+    }
+
+    #[test]
     fn usb_paths_distinguish_interfaces_and_bluetooth_services() {
-        assert_eq!(usb_ids(r"\\?\hid#vid_1532&pid_0290&mi_02&col01#7&abcd"), Some((0x1532, 0x0290, 2)));
-        assert_eq!(usb_ids(r"\\?\hid#vid_046d&pid_c548#7&abcd"), Some((0x046d, 0xc548, 0)));
-        assert_eq!(usb_ids(r"\\?\hid#{00001812-0000-1000-8000-00805f9b34fb}_vid&00021532_pid&0290#7&abcd"), None);
-        assert_eq!(usb_ids(r"\\?\hid#vid_1532&pid_0290&mi_invalid#7&abcd"), None);
+        assert_eq!(
+            usb_ids(r"\\?\hid#vid_1532&pid_0290&mi_02&col01#7&abcd"),
+            Some((0x1532, 0x0290, 2))
+        );
+        assert_eq!(
+            usb_ids(r"\\?\hid#vid_046d&pid_c548#7&abcd"),
+            Some((0x046d, 0xc548, 0))
+        );
+        assert_eq!(
+            usb_ids(r"\\?\hid#{00001812-0000-1000-8000-00805f9b34fb}_vid&00021532_pid&0290#7&abcd"),
+            None
+        );
+        assert_eq!(
+            usb_ids(r"\\?\hid#vid_1532&pid_0290&mi_invalid#7&abcd"),
+            None
+        );
     }
 
     #[test]
@@ -773,6 +864,16 @@ mod tests {
         assert_eq!(trend.minutes(), None);
         trend.observe(start + Duration::from_secs(9010), 50);
         assert_eq!(trend.initial, 50);
+    }
+
+    #[test]
+    fn pnp_filter_accepts_mixed_case_and_rejects_partial_bus_names() {
+        let id: Vec<_> = r"BthLE\Dev_123".encode_utf16().collect();
+        assert!(starts_with_id(&id, b"BTHLE\\DEV_"));
+        assert!(!starts_with_id(&id[..5], b"BTHLE\\"));
+        assert!(!starts_with_id(&id, b"BTHLEDEVICE\\"));
+        // A non-ASCII UTF-16 code unit with the same low byte is not ASCII.
+        assert!(!starts_with_id(&[0x0142], b"B"));
     }
 
     #[test]

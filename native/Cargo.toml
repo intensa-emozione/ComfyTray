@@ -1,7 +1,10 @@
 [package]
 name = "comfy-tray"
-version = "3.9.8"
+version = "3.10.0"
 edition = "2021"
+
+[features]
+ryzen-sensor = []
 
 [[bin]]
 name = "ComfyTray"
@@ -10,6 +13,7 @@ path = "src/main.rs"
 [[bin]]
 name = "ComfyTraySensor"
 path = "src/sensor.rs"
+required-features = ["ryzen-sensor"]
 
 [dependencies]
 windows = { version = "0.58.0", features = [

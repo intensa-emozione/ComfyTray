@@ -5,7 +5,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$names = 'ComfyTray', 'ComfyTraySensor'
+$names = @('ComfyTray')
+foreach ($optional in 'ComfyTrayHardware','ComfyTraySensor') {
+    if (Get-Process -Name $optional -ErrorAction SilentlyContinue) { $names += $optional }
+}
 $logical = [int](Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
 if ($logical -lt 1) { throw 'Cannot determine logical CPU count.' }
 
@@ -65,7 +68,7 @@ while ($true) {
     if ($delay -gt 0) { Start-Sleep -Milliseconds $delay }
 }
 
-$results = foreach ($name in $names) {
+$results = @(foreach ($name in $names) {
     $s = $stats[$name]
     [pscustomobject][ordered]@{
         Process = $name
@@ -81,10 +84,13 @@ $results = foreach ($name in $names) {
         dReadB = $s.Read
         dWriteB = $s.Write
     }
-}
+})
 $total = [ordered]@{ Process = 'Total'; PID = '' }
 foreach ($key in $results[0].PSObject.Properties.Name) {
-    if (!$total.Contains($key)) { $total[$key] = $results[0].$key + $results[1].$key }
+    if (!$total.Contains($key)) {
+        $total[$key] = 0.0
+        foreach ($row in $results) { $total[$key] += $row.$key }
+    }
 }
 $total.PeakPrivWS = $totalPeak / 1MB
 $results += [pscustomobject]$total

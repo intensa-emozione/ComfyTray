@@ -176,10 +176,11 @@ fn wddm() -> Option<(i32, Source)> {
     best
 }
 
-pub fn temperature() -> Option<(i32, Source)> {
-    crate::details::nvidia_temperature()
-        .map(|t| (t, Source::Nvidia))
-        .or_else(wddm)
+pub fn temperature(allow_wddm: bool) -> Option<(i32, Source)> {
+    if let Some(t) = crate::details::nvidia_temperature() {
+        return Some((t, Source::Nvidia));
+    }
+    if allow_wddm { wddm() } else { None }
 }
 
 #[test]

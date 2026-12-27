@@ -10,7 +10,7 @@ $startupName=[regex]::Match($script,'#define StartupName "([^"]+)"').Groups[1].V
 if (!$version -or !$startupName) {throw 'Missing installer metadata'}
 $installer=Join-Path $PSScriptRoot "output\ComfyTray-Setup-$version.exe"
 $exe=Join-Path $root 'ComfyTray.exe'
-$original=@(Get-Process ComfyTray -ErrorAction SilentlyContinue | Where-Object Path -in $exe,'C:\Soft\ComfyTray.exe')
+$original=@(Get-Process ComfyTray -ErrorAction SilentlyContinue | Where-Object Path -eq $exe)
 if ($original.Count -ne 1) {throw 'Expected one accessible portable copy'}
 $path=$original[0].Path
 $run='HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -37,7 +37,7 @@ if ((Test-Path $key) -or (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\P
 }
 $dir=Join-Path "$env:TEMP\opencode" ("ComfyTray-Install-" + [guid]::NewGuid())
 $testExe=Join-Path $dir 'ComfyTray.exe'
-$before=Get-ItemPropertyValue 'HKCU:\Software\ComfyTray' Cards
+$before=Get-ItemPropertyValue 'HKCU:\Software\ComfyTray' Cards -ErrorAction SilentlyContinue
 $expected=(Get-FileHash -LiteralPath $exe).Hash
 function Install-TestCopy([string]$TaskArgs, [bool]$ExpectShortcut) {
     $argsSetup="/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$dir`" $TaskArgs"
@@ -80,7 +80,7 @@ try {
         Start-Process $path -ArgumentList '--start'
     }
 }
-if ((Get-ItemPropertyValue 'HKCU:\Software\ComfyTray' Cards) -ne $before) {throw 'Preferences changed'}
+if ((Get-ItemPropertyValue 'HKCU:\Software\ComfyTray' Cards -ErrorAction SilentlyContinue) -ne $before) {throw 'Preferences changed'}
 if ((Get-Item $run).GetValue('ComfyTray') -cne $auto) {throw 'Legacy autostart changed'}
 $afterManualHash=if (Test-Path -LiteralPath $manualShortcut) {(Get-FileHash -LiteralPath $manualShortcut).Hash}
 if ($afterManualHash -ne $manualHash) {throw 'Manual Startup shortcut changed'}

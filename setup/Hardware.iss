@@ -3,8 +3,8 @@
 SetupIconFile=..\native\resources\ComfyTray.ico
 AppId={{02A8BA06-47E0-466C-BCBB-94429686DDCA}
 AppName=ComfyTray Hardware
-AppVersion=3.9.8
-VersionInfoVersion=3.9.8.0
+AppVersion=3.10.0
+VersionInfoVersion=3.10.0.0
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
@@ -43,8 +43,10 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
-  if FileExists(ExpandConstant('{commonpf64}\ComfyTray\ComfyTraySensor.exe')) then
+  if FileExists(ExpandConstant('{commonpf64}\ComfyTray\ComfyTraySensor.exe')) then begin
     Result := 'Уже установлен датчик ComfyTray для Ryzen. Одновременно запускать два датчика не требуется.';
+    exit;
+  end;
   if FileExists(ExpandConstant('{#Dir}\Task.ps1')) then
     if not RunTask('Stop') then Result := 'Не удалось остановить предыдущую версию датчика.';
 end;

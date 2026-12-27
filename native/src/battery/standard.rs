@@ -6,13 +6,17 @@ use windows::Win32::Devices::HumanInterfaceDevice::*;
 const PAGE: u16 = 0x06;
 const USAGE: u16 = 0x20;
 
-pub(super) fn read(handle: &Handle, caps: &HIDP_CAPS) -> Option<(String, u8)> {
+pub(super) fn read(
+    handle: &Handle,
+    caps: &HIDP_CAPS,
+    data: PHIDP_PREPARSED_DATA,
+) -> Option<(String, u8)> {
     let count = caps.NumberFeatureValueCaps;
     let length = usize::from(caps.FeatureReportByteLength);
     if !(1..=256).contains(&count) || !(2..=1024).contains(&length) {
         return None;
     }
-    let level = handle.with_preparsed(|data| {
+    let level = {
         let mut values = vec![HIDP_VALUE_CAPS::default(); usize::from(count)];
         let mut found = count;
         let status = unsafe {
@@ -53,7 +57,7 @@ pub(super) fn read(handle: &Handle, caps: &HIDP_CAPS) -> Option<(String, u8)> {
             (status == HIDP_STATUS_SUCCESS).then_some(())?;
             percent(raw, value.LogicalMin, value.LogicalMax)
         })
-    })?;
+    }?;
     let name = handle.product()?;
     let name = match (caps.UsagePage, caps.Usage) {
         (1, 2) => Kind::Mouse.label(&name),

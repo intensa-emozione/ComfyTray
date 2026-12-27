@@ -122,7 +122,10 @@ fn extra(kind: Kind, request: bool) -> String {
     if kind == Kind::Internet {
         return details::internet();
     }
-    if !matches!(kind, Kind::Cpu | Kind::Gpu | Kind::Vpn) {
+    if kind == Kind::Vpn {
+        return details::vpn();
+    }
+    if !matches!(kind, Kind::Cpu | Kind::Gpu) {
         return String::new();
     }
     if request {
@@ -133,7 +136,6 @@ fn extra(kind: Kind, request: bool) -> String {
                     let value = match k {
                         Kind::Cpu => details::cpu(),
                         Kind::Gpu => details::gpu(),
-                        Kind::Vpn => details::vpn(),
                         _ => continue,
                     };
                     if let Ok(mut slot) = RESULT.lock() {
@@ -211,7 +213,11 @@ fn append_cpu_power(text: &mut String, power: i32) {
 }
 
 fn describe(pill: &Pill, request: bool) -> String {
-    let more = extra(pill.accent.into(), request);
+    // Do not display a cached adapter name after a disconnect.
+    let more = match pill.accent {
+        Accent::Vpn(Some(false) | None) => String::new(),
+        _ => extra(pill.accent.into(), request),
+    };
     let mut text = match pill.accent {
         Accent::Battery(p) => return battery_text(&pill.full_title, p),
         Accent::Cpu(_) | Accent::Gpu(_) => {
@@ -227,12 +233,12 @@ fn describe(pill: &Pill, request: bool) -> String {
             s
         }
         Accent::Internet(_) => format!("Интернет · {}", pill.value),
-        Accent::Vpn(_) => format!(
+        Accent::Vpn(state) => format!(
             "VPN · {}",
-            if pill.accent == Accent::Vpn(Some(true)) {
-                "Подключён"
-            } else {
-                "Выключен"
+            match state {
+                Some(true) => "Подключён",
+                Some(false) => "Выключен",
+                None => "Нет данных",
             }
         ),
         Accent::Language => format!("Раскладка · {}\nЯзык ввода активного окна", pill.value),
@@ -290,9 +296,23 @@ pub(super) unsafe fn battery_at(pt: POINT, bar: HWND) -> bool {
 }
 
 unsafe fn target_at(pt: POINT, clicked: Option<HWND>) -> Option<Target> {
-    let panels = PANELS.with(|p| p.try_borrow().ok().map(|p| p.clone()))?;
-    for (bar, _, panel) in panels {
+    // Most ticks are outside every panel. Check the last layout first,
+    // without cloning the window list or borrowing it across Win32 calls.
+    for index in 0.. {
+        let (bar, _, panel) = PANELS.with(|p| p.try_borrow().ok()?.get(index).copied())?;
         if bar.is_invalid() || clicked.is_some_and(|b| b != bar) {
+            continue;
+        }
+        if clicked.is_none()
+            && !VIEWS.with(|views| {
+                views.borrow().get(&(panel.0 as usize)).is_some_and(|view| {
+                    view.try_borrow().is_ok_and(|v| {
+                        let r = v.bounds;
+                        pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+                    })
+                })
+            })
+        {
             continue;
         }
         let Some(area) = bounds(panel) else {
@@ -733,6 +753,22 @@ fn thermal_queries_fit_in_hover_delay_without_idle_polling() {
             .collect();
         assert_eq!(requests, expected);
     }
+}
+
+#[test]
+fn disconnected_vpn_never_shows_a_cached_tunnel() {
+    let mut pill = Pill {
+        accent: Accent::Vpn(Some(false)),
+        bounds: RECT::default(),
+        icon: None,
+        pad: 0,
+        title: String::new(),
+        full_title: String::new(),
+        value: String::new(),
+    };
+    assert_eq!(describe(&pill, true), "VPN · Выключен");
+    pill.accent = Accent::Vpn(None);
+    assert_eq!(describe(&pill, true), "VPN · Нет данных");
 }
 
 #[test]

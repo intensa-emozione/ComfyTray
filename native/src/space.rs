@@ -206,7 +206,7 @@ unsafe fn on_worker(run: impl FnOnce()) {
 // Only reuse a measurement for the same bar. edges() also checks bounds and DPI.
 // A measured full bar always replaces the previous reading immediately.
 fn remember(
-    cache: &mut Vec<(Span, std::time::Instant)>,
+    cache: &mut Vec<(Span, Option<std::time::Instant>)>,
     bar: usize,
     sample: Option<Span>,
     now: std::time::Instant,
@@ -214,16 +214,20 @@ fn remember(
 ) -> Option<Span> {
     if let Some(span) = sample {
         cache.retain(|(old, _)| old.bar != bar);
-        cache.push((span, now));
+        cache.push((span, None));
         return Some(span);
     }
-    let (span, last) = cache.iter_mut().find(|(s, _)| s.bar == bar)?;
-    // Explorer owns the foreground for the entire context menu, which can
-    // stay open indefinitely. Allow two more scans after focus returns.
-    if taskbar_active {
-        *last = now;
+    let (span, missing_since) = cache.iter_mut().find(|(s, _)| s.bar == bar)?;
+    // A stable scan interval is itself two seconds. Start the grace period
+    // on the first *failed* scan, otherwise a single empty tree hides the bar.
+    let first = missing_since.get_or_insert(now);
+    if now.duration_since(*first) >= Duration::from_secs(2) {
+        return None;
     }
-    (now.duration_since(*last) < Duration::from_secs(2)).then_some(*span)
+    if taskbar_active {
+        *first = now;
+    }
+    Some(*span)
 }
 
 pub fn watch(controller: HWND, shell_events: bool) {
@@ -322,6 +326,32 @@ mod tests {
             ..span
         };
         assert!(remember(&mut cache, 2, Some(full), now, true) == Some(full));
+    }
+
+    #[test]
+    fn first_missed_scan_after_idle_does_not_remove_or_revive_the_panel() {
+        let now = std::time::Instant::now();
+        let span = Span {
+            bar: 1,
+            bounds: RECT::default(),
+            dpi: 96,
+            edges: (100, 400),
+            clock_left: None,
+        };
+        let mut cache = Vec::new();
+        remember(&mut cache, 1, Some(span), now, false);
+        assert!(remember(&mut cache, 1, None, now + Duration::from_secs(3), false) == Some(span));
+        assert!(remember(&mut cache, 1, None, now + Duration::from_secs(5), false).is_none());
+        assert!(remember(&mut cache, 1, None, now + Duration::from_secs(6), true).is_none());
+        assert!(
+            remember(
+                &mut cache,
+                1,
+                Some(span),
+                now + Duration::from_secs(7),
+                false
+            ) == Some(span)
+        );
     }
 
     #[test]

@@ -58,3 +58,64 @@ fn taskbar_cards_fit_hd_through_uhd() {
         }
     }
 }
+
+#[test]
+fn partial_temperature_paint_matches_a_full_frame() {
+    unsafe fn render(row: &[Pill], area: RECT, style: Style, dpi: i32) -> Vec<u32> {
+        let w = area.right - area.left;
+        let h = area.bottom - area.top;
+        let mut info = strip_info(w);
+        info.bmiHeader.biHeight = -h;
+        let dc = CreateCompatibleDC(None);
+        let mut data = std::ptr::null_mut();
+        let image = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut data, None, 0).unwrap();
+        let old = SelectObject(dc, image);
+        let bg = rgb(32, 34, 41);
+        let _ = SetViewportOrgEx(dc, -area.left, -area.top, None);
+        let brush = CreateSolidBrush(transparent_key(bg));
+        FillRect(dc, &area, brush);
+        draw_row(dc, row, bg, dpi, style, None);
+        let _ = GdiFlush();
+        let pixels = std::slice::from_raw_parts(data.cast::<u32>(), (w * h) as usize).to_vec();
+        SelectObject(dc, old);
+        let _ = DeleteObject(brush);
+        let _ = DeleteObject(image);
+        let _ = DeleteDC(dc);
+        pixels
+    }
+    for dpi in [96, 168] {
+        for design in 0..settings::DESIGNS.len() as u8 {
+            let style = Style {
+                display: appearance::ICONS,
+                design,
+                ..Style::default()
+            };
+            let mut values = vec![
+                ("Мышь".into(), "51%".into(), Accent::Battery(51)),
+                ("CPU".into(), "49°C".into(), Accent::Cpu(Some(49))),
+                ("GPU".into(), "45°C".into(), Accent::Gpu(Some(45))),
+            ];
+            let h = px(48, dpi);
+            unsafe {
+                let (mut row, w) = styled_layout(values.clone(), px(600, dpi), h, dpi, style);
+                let area = rect(0, 0, w, h);
+                let mut pixels = render(&row, area, style, dpi);
+                values[1] = ("CPU".into(), "91°C".into(), Accent::Cpu(Some(91)));
+                let dirty = update_values(&mut row, &values).unwrap();
+                let patch = render(&row, dirty, style, dpi);
+                let stride = (dirty.right - dirty.left) as usize;
+                for (i, line) in patch.chunks_exact(stride).enumerate() {
+                    let start = ((dirty.top + i as i32) * w + dirty.left) as usize;
+                    pixels[start..start + stride].copy_from_slice(line);
+                }
+                let expected = render(&row, area, style, dpi);
+                let errors = pixels
+                    .iter()
+                    .zip(expected)
+                    .filter(|(a, b)| **a != *b)
+                    .count();
+                assert_eq!(errors, 0, "design {design}, dpi {dpi}");
+            }
+        }
+    }
+}

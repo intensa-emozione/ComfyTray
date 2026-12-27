@@ -5,6 +5,11 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $version = [regex]::Match((Get-Content "$PSScriptRoot\ComfyTray.iss" -Raw),'#define Version "([\d.]+)"').Groups[1].Value
 if (!$version) { throw 'Missing setup version' }
+$crateVersion = [regex]::Match((Get-Content "$root\native\Cargo.toml" -Raw),'(?m)^version = "([\d.]+)"').Groups[1].Value
+$helperVersion = [regex]::Match((Get-Content "$PSScriptRoot\Hardware.iss" -Raw),'(?m)^AppVersion=([\d.]+)').Groups[1].Value
+if ($version -ne $crateVersion -or $version -ne $helperVersion) {
+    throw "Version mismatch: setup=$version app=$crateVersion hardware=$helperVersion"
+}
 $installerPath = "$PSScriptRoot\output\ComfyTray-Setup-$version.exe"
 
 function Confirm-Publisher([string]$Path) {
@@ -18,6 +23,14 @@ foreach ($file in 'ComfyTray.exe','hardware\dist\ComfyTrayHardware.exe') {
     if (!(Test-Path -LiteralPath "$root\$file" -PathType Leaf)) {
         throw "Missing input: $root\$file"
     }
+}
+# Catch a partial or stale hardware package before compiling either installer.
+$manifest = Get-Content -LiteralPath "$root\hardware\SHA256SUMS"
+$payload = Get-ChildItem -LiteralPath "$root\hardware\dist" -File -Recurse
+if ($payload.Count -ne $manifest.Count) { throw 'Unexpected hardware package contents' }
+foreach ($file in $payload) {
+    $record = (Get-FileHash -LiteralPath $file.FullName).Hash + ' ' + $file.Name
+    if ($manifest -notcontains $record) { throw "Hardware package mismatch: $($file.Name)" }
 }
 if (!$PSBoundParameters.ContainsKey('ISCC') -and !(Test-Path -LiteralPath $ISCC)) {
     $dir = Split-Path -Parent $ISCC
