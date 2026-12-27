@@ -6,7 +6,7 @@ pub const ICONS: u8 = 3;
 // shortening it: two peripherals can have exactly the same battery reading.
 pub fn icon(title: &str, kind: Accent) -> char {
     match kind {
-        Accent::Battery(p) => match battery_base(title) {
+        Accent::Battery(p) | Accent::SavedBattery(p) => match battery_base(title) {
             "Наушники" => '\u{e7f6}',
             "Мышь" => '\u{e962}',
             "Клавиатура" => '\u{e765}',
@@ -80,7 +80,9 @@ impl Style {
             )
         };
         match kind {
-            Accent::Battery(p) => gradient(p.into(), &[(0, hot), (50, middle), (100, positive)]),
+            Accent::Battery(p) | Accent::SavedBattery(p) => {
+                gradient(p.into(), &[(0, hot), (50, middle), (100, positive)])
+            }
             Accent::Cpu(Some(t)) | Accent::Gpu(Some(t)) => {
                 gradient(t, &[(35, cool), (65, middle), (90, hot)])
             }
@@ -107,7 +109,7 @@ impl Style {
                 title.clear();
             } else {
                 match kind {
-                    Accent::Battery(_) => {
+                    Accent::Battery(_) | Accent::SavedBattery(_) => {
                         let base = battery_base(title);
                         let suffix = &title[base.len()..];
                         let short = match base {
@@ -345,7 +347,11 @@ mod tests {
             ("Клавиатура №1".into(), "51%".into(), Accent::Battery(51)),
             ("Клавиатура №2".into(), "51%".into(), Accent::Battery(51)),
         ];
-        Style { display: 1, ..Style::default() }.compact(&mut items);
+        Style {
+            display: 1,
+            ..Style::default()
+        }
+        .compact(&mut items);
         assert_eq!(items[0].0, "Клав. №1");
         assert_eq!(items[1].0, "Клав. №2");
     }

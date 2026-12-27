@@ -259,7 +259,7 @@ pub fn style(bar: HWND) -> Style {
 
 fn bit(accent: Accent) -> u32 {
     match accent {
-        Accent::Battery(_) => 1,
+        Accent::Battery(_) | Accent::SavedBattery(_) => 1,
         Accent::Cpu(None) | Accent::Gpu(None) | Accent::Internet(None) | Accent::Vpn(None) => 0,
         Accent::Cpu(_) => 2,
         Accent::Gpu(_) => 4,
@@ -271,7 +271,7 @@ fn bit(accent: Accent) -> u32 {
 }
 
 fn item_bit(item: &Item) -> u32 {
-    if matches!(item.2, Accent::Battery(_)) {
+    if matches!(item.2, Accent::Battery(_) | Accent::SavedBattery(_)) {
         return match battery_base(&item.0) {
             "Наушники" => 128,
             "Мышь" => 256,

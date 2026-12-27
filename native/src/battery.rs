@@ -1,5 +1,7 @@
 //! Peripheral battery telemetry from Windows and specific USB receivers.
 mod ble;
+mod cache;
+pub use cache::{fresh, levels, persist, restore};
 mod hidpp;
 mod razer;
 mod standard;
@@ -46,7 +48,8 @@ static SOURCES: Mutex<Vec<Reading>> = Mutex::new(Vec::new());
 struct Reading {
     name: String,
     source: &'static str,
-    time: windows::Win32::Foundation::SYSTEMTIME,
+    stamp: u64,
+    instance: String,
     trend: Trend,
     fresh: bool,
 }
@@ -111,12 +114,19 @@ pub fn last_seen(name: &str, level: u8) -> Option<String> {
     let r = sources
         .iter()
         .find(|r| r.name.eq_ignore_ascii_case(name) && r.trend.level == level)?;
-    let t = r.time;
-    let mut text = format!(
-        "{}\nЗамер: {:02}.{:02}.{} в {:02}:{:02}:{:02}",
-        r.source, t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute, t.wSecond
-    );
-    if !r.fresh || r.trend.last.elapsed() >= Duration::from_secs(20) {
+    let t = cache::local_time(r.stamp)?;
+    let mut text = if r.source == "legacy" {
+        format!(
+            "Старый кэш от {:02}.{:02}.{} в {:02}:{:02}\nВремя замера неизвестно",
+            t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute
+        )
+    } else {
+        format!(
+            "{}\nЗамер: {:02}.{:02}.{} в {:02}:{:02}:{:02}",
+            r.source, t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute, t.wSecond
+        )
+    };
+    if !r.is_fresh() {
         text.push_str("\nНет свежих данных");
     } else if let Some(minutes) = r.trend.minutes() {
         let duration = match minutes {
@@ -164,47 +174,25 @@ pub fn readings() -> Vec<(String, u8)> {
         return Vec::new();
     };
     let epoch = RESUME_EPOCH.load(Ordering::Relaxed);
-    let mut readings = bluetooth_readings();
+    let mut instances = HashMap::new();
+    let mut readings = bluetooth_readings(&mut instances);
     let bluetooth_count = readings.len();
     usb_readings(&mut readings);
     let readings = merge_levels(readings, bluetooth_count);
+    let removed = cache::unpaired(&readings);
     if let Ok(mut sources) = SOURCES.lock() {
         // A slow device call can span sleep. Don't undo resume()'s invalidation
         // or overwrite the saved panel levels with pre-sleep data.
         if epoch != RESUME_EPOCH.load(Ordering::Relaxed) {
             return Vec::new();
         }
-        let now = Instant::now();
-        let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-        for r in &mut *sources {
-            r.fresh = false;
-        }
-        for (name, level, source) in &readings {
-            let source = *source;
-            if let Some(r) = sources
-                .iter_mut()
-                .find(|r| r.name.eq_ignore_ascii_case(name))
-            {
-                if r.source != source {
-                    r.trend = Trend::new(now, *level);
-                }
-                r.trend.observe(now, *level);
-                r.time = time;
-                r.source = source;
-                r.fresh = true;
-            } else {
-                if sources.len() >= 128 {
-                    sources.remove(0);
-                }
-                sources.push(Reading {
-                    name: name.clone(),
-                    source,
-                    time,
-                    trend: Trend::new(now, *level),
-                    fresh: true,
-                });
-            }
-        }
+        cache::update(
+            &mut sources,
+            &readings,
+            &instances,
+            &removed,
+            cache::seconds(),
+        );
     }
     let mut readings: Vec<_> = readings
         .into_iter()
@@ -250,7 +238,7 @@ fn starts_with_id(id: &[u16], prefix: &[u8]) -> bool {
         })
 }
 
-fn bluetooth_readings() -> Vec<(String, u8)> {
+fn bluetooth_readings(instances: &mut HashMap<String, String>) -> Vec<(String, u8)> {
     let ids = list(
         |len| unsafe {
             CM_Get_Device_ID_List_SizeW(len, PCWSTR::null(), CM_GETIDLIST_FILTER_PRESENT)
@@ -283,13 +271,19 @@ fn bluetooth_readings() -> Vec<(String, u8)> {
         let Some(pct) = byte_property(node, &BT_BATTERY, DEVPROP_TYPE_BYTE) else {
             continue;
         };
-        if pct > 100 || disconnected(node) {
+        if pct > 100 {
             continue;
         }
         let Some(root) = bluetooth_root(node, id) else {
             continue;
         };
-        if root != node && disconnected(root) {
+        let direct = connected(node);
+        let parent = if root == node {
+            direct
+        } else {
+            connected(root)
+        };
+        if !connected_reading(parent, direct) {
             continue;
         }
         // Prefer the device reading to a cached GATT/HID child, in either scan order.
@@ -313,7 +307,13 @@ fn bluetooth_readings() -> Vec<(String, u8)> {
     }
     devices
         .into_iter()
-        .filter_map(|(node, pct)| Some((device_name(node)?, pct)))
+        .filter_map(|(node, pct)| {
+            let name = device_name(node)?;
+            if let Some(id) = string_property(node, &DEVPKEY_Device_InstanceId) {
+                instances.insert(name.clone(), id);
+            }
+            Some((name, pct))
+        })
         .collect()
 }
 
@@ -340,8 +340,23 @@ fn bluetooth_root(mut node: u32, id: &[u16]) -> Option<u32> {
     None
 }
 
-fn disconnected(node: u32) -> bool {
-    connected(node) == Some(false)
+// A cached percentage alone does not establish a new observation.
+fn connected_reading(root: Option<bool>, child: Option<bool>) -> bool {
+    root != Some(false) && child != Some(false) && (root == Some(true) || child == Some(true))
+}
+
+#[test]
+fn offline_windows_property_cannot_keep_a_cached_level_alive() {
+    for pair in [
+        (None, None),
+        (Some(false), Some(true)),
+        (Some(true), Some(false)),
+        (Some(false), None),
+    ] {
+        assert!(!connected_reading(pair.0, pair.1));
+    }
+    assert!(connected_reading(Some(true), None));
+    assert!(connected_reading(None, Some(true)));
 }
 
 fn connected(node: u32) -> Option<bool> {

@@ -24,7 +24,7 @@ enum Kind {
 impl From<Accent> for Kind {
     fn from(a: Accent) -> Self {
         match a {
-            Accent::Battery(_) => Self::Battery,
+            Accent::Battery(_) | Accent::SavedBattery(_) => Self::Battery,
             Accent::Cpu(_) => Self::Cpu,
             Accent::Gpu(_) => Self::Gpu,
             Accent::Internet(_) => Self::Internet,
@@ -159,18 +159,14 @@ fn extra(kind: Kind, request: bool) -> String {
 }
 
 fn battery_text(title: &str, percent: u8) -> String {
-    let name = READINGS
-        .lock()
-        .ok()
-        .and_then(|readings| {
-            battery_entries(&readings)
-                .into_iter()
-                .find(|(label, _, p)| label == title && *p == percent)
-                .map(|(_, name, _)| name.to_owned())
-        })
+    let readings = battery::levels();
+    let name = battery_entries(&readings)
+        .into_iter()
+        .find(|(label, _, p)| label == title && *p == percent)
+        .map(|(_, name, _)| name.to_owned())
         .unwrap_or_else(|| title.to_owned());
     let mut text = format!("{title} · {percent}%");
-    if percent <= alerts::low() {
+    if percent <= alerts::low() && battery::fresh(&name, percent) {
         text.push_str(" · Низкий заряд");
     }
     let display = device_display_name(&name);
@@ -219,7 +215,7 @@ fn describe(pill: &Pill, request: bool) -> String {
         _ => extra(pill.accent.into(), request),
     };
     let mut text = match pill.accent {
-        Accent::Battery(p) => return battery_text(&pill.full_title, p),
+        Accent::Battery(p) | Accent::SavedBattery(p) => return battery_text(&pill.full_title, p),
         Accent::Cpu(_) | Accent::Gpu(_) => {
             let i = usize::from(matches!(pill.accent, Accent::Gpu(_)));
             let peak = PEAKS.with(Cell::get)[i];
@@ -292,7 +288,8 @@ unsafe fn target() -> Option<Target> {
 }
 
 pub(super) unsafe fn battery_at(pt: POINT, bar: HWND) -> bool {
-    target_at(pt, Some(bar)).is_some_and(|t| matches!(t.pill.accent, Accent::Battery(_)))
+    target_at(pt, Some(bar))
+        .is_some_and(|t| matches!(t.pill.accent, Accent::Battery(_) | Accent::SavedBattery(_)))
 }
 
 unsafe fn target_at(pt: POINT, clicked: Option<HWND>) -> Option<Target> {

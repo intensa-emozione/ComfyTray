@@ -50,8 +50,6 @@ const SHELL_TIMER: usize = 105;
 const FRAME_MS: u32 = 66;
 static BATTERY_WAKE: std::sync::OnceLock<std::sync::mpsc::Sender<bool>> =
     std::sync::OnceLock::new();
-static READINGS: Mutex<Vec<(String, u8)>> = Mutex::new(Vec::new());
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Device {
     Headset,
@@ -209,38 +207,10 @@ fn battery_cache_path() -> Option<PathBuf> {
     )
 }
 
-fn load_battery_cache() -> Vec<(String, u8)> {
-    battery_cache_path()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .map(|contents| parse_battery_cache(&contents))
-        .unwrap_or_default()
-}
-
-fn save_battery_cache(readings: &[(String, u8)]) {
-    if readings.is_empty() {
-        return;
-    }
-    let Some(path) = battery_cache_path() else {
-        return;
-    };
-    let mut contents = String::from("ComfyTray batteries v2\n");
-    contents.extend(
-        readings
-            .iter()
-            .filter(|(name, percentage)| *percentage <= 100 && !name.contains(['\t', '\r', '\n']))
-            .map(|(name, percentage)| format!("{name}\t{percentage}\n")),
-    );
-    if fs::create_dir_all(path.parent().unwrap_or(path.as_path())).is_ok() {
-        let temporary = path.with_extension("tmp");
-        if fs::write(&temporary, contents).is_ok() && fs::rename(&temporary, &path).is_err() {
-            let _ = fs::remove_file(temporary);
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Accent {
     Battery(u8),
+    SavedBattery(u8),
     Cpu(Option<i32>),
     Gpu(Option<i32>),
     Internet(Option<bool>),
@@ -260,7 +230,7 @@ enum Group {
 impl Accent {
     fn group(self) -> Group {
         match self {
-            Self::Battery(_) => Group::Power,
+            Self::Battery(_) | Self::SavedBattery(_) => Group::Power,
             Self::Cpu(_) | Self::Gpu(_) => Group::Sensors,
             Self::Internet(_) | Self::Vpn(_) | Self::Language => Group::Status,
             Self::Clock => Group::Clock,
@@ -304,7 +274,7 @@ fn accent_color(accent: Accent) -> COLORREF {
     let amber = rgb(231, 197, 137);
     let green = rgb(131, 207, 167);
     match accent {
-        Accent::Battery(p) => gradient(
+        Accent::Battery(p) | Accent::SavedBattery(p) => gradient(
             i32::from(p),
             &[
                 (0, red),
@@ -678,17 +648,24 @@ fn battery_entries(readings: &[(String, u8)]) -> Vec<(String, &str, u8)> {
 }
 
 fn battery_items() -> Vec<Item> {
-    let Ok(readings) = READINGS.lock() else {
-        return Vec::new();
-    };
+    let readings = battery::levels();
+    battery_cards(&readings, battery::fresh)
+}
+
+fn battery_cards(readings: &[(String, u8)], fresh: impl Fn(&str, u8) -> bool) -> Vec<Item> {
     let low = alerts::low();
-    battery_entries(&readings)
+    battery_entries(readings)
         .into_iter()
-        .map(|(title, _, p)| {
+        .map(|(title, name, p)| {
+            let live = fresh(name, p);
             (
                 title,
-                format!("{p}%{}", if p <= low { "!" } else { "" }),
-                Accent::Battery(p),
+                format!("{p}%{}", if live && p <= low { "!" } else { "" }),
+                if live {
+                    Accent::Battery(p)
+                } else {
+                    Accent::SavedBattery(p)
+                },
             )
         })
         .collect()
@@ -740,7 +717,7 @@ unsafe fn styled_layout(
             }
             5 => {
                 for (title, _, accent) in &mut items {
-                    if matches!(accent, Accent::Battery(_)) {
+                    if matches!(accent, Accent::Battery(_) | Accent::SavedBattery(_)) {
                         let suffix = &title[battery_base(title).len()..];
                         *title = title.chars().take(1).collect::<String>() + suffix;
                     }
@@ -826,13 +803,13 @@ unsafe fn measure_row(
         let mut value_width = measure_text(meter, value);
         if reserve_value_width {
             let reserve = match accent {
-                Accent::Battery(_) => "99%!",
+                Accent::Battery(_) | Accent::SavedBattery(_) => "99%!",
                 Accent::Cpu(_) | Accent::Gpu(_) => "125°C",
                 _ => "",
             };
             if !reserve.is_empty() {
                 value_width = value_width.max(measure_text(meter, reserve));
-                if matches!(accent, Accent::Battery(_)) {
+                if matches!(accent, Accent::Battery(_) | Accent::SavedBattery(_)) {
                     value_width = value_width.max(measure_text(meter, "100%"));
                 }
             }
@@ -1804,7 +1781,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 update_panels(true)
             }
             space::UPDATED => update_panels(true),
+            WM_ENDSESSION if wp.0 != 0 => battery::persist(true),
             WM_DESTROY => {
+                battery::persist(true);
                 tooltip::dismiss();
                 PostQuitMessage(0);
             }
@@ -1968,9 +1947,7 @@ fn main() {
         // Copy its numeric handle into the polling thread and reconstruct it only
         // for posting the window-thread notification.
         let notify_hwnd = hwnd.0 as isize;
-        if let Ok(mut cache) = READINGS.lock() {
-            *cache = load_battery_cache();
-        }
+        battery::restore();
         // Show saved peripheral readings immediately, while the first hardware
         // poll is still running on the background thread.
         let _ = PostMessageW(hwnd, BATTERY_UPDATED, WPARAM(0), LPARAM(0));
@@ -1981,20 +1958,13 @@ fn main() {
             let start = Instant::now();
             let readings = battery::readings();
             let replies = readings.len();
-            let snapshot = READINGS.lock().ok().and_then(|mut cache| {
-                let previous = cache.clone();
-                remember_readings(&mut cache, readings);
-                (*cache != previous).then(|| cache.clone())
-            });
             let _ = PostMessageW(
                 HWND(notify_hwnd as *mut std::ffi::c_void),
                 BATTERY_UPDATED,
                 WPARAM(manual as usize),
                 LPARAM(replies as isize),
             );
-            if let Some(cache) = snapshot {
-                save_battery_cache(&cache);
-            }
+            battery::persist(false);
             // Coalesce device notifications and clicks. A click during a
             // hardware read always gets a subsequent, fresh poll.
             manual = rx
@@ -2145,12 +2115,11 @@ mod tests {
 
     #[test]
     fn keyboard_at_17_has_a_visible_warning() {
-        let saved = std::mem::replace(
-            &mut *READINGS.lock().unwrap(),
-            vec![("Wireless keyboard".into(), 17)],
-        );
-        let items = battery_items();
-        *READINGS.lock().unwrap() = saved;
+        let readings = vec![("Wireless keyboard".into(), 17)];
+        let items = battery_cards(&readings, |_, _| true);
+        let saved = battery_cards(&readings, |_, _| false);
+        assert_eq!(saved[0].1, "17%");
+        assert!(!alerts::active(saved[0].2));
         for dpi in [96, 168] {
             let (labels, _) = unsafe { layout(items.clone(), px(250, dpi), px(48, dpi), dpi) };
             assert_eq!(labels[0].value, "17%!");

@@ -1,5 +1,5 @@
-# Displays a synthetic low battery on both taskbars using a private cache.
-# Requires the mouse card on both panels and animated charge highlighting.
+# A stale mouse must not trigger the red warning wave. Check automatic
+# expiry on two panels with the mouse and headset cards enabled.
 $ErrorActionPreference='Stop'
 $original=Get-Process ComfyTray
 $exe=$original.Path
@@ -7,7 +7,9 @@ $portable = Join-Path (Split-Path -Parent $PSScriptRoot) 'ComfyTray.exe'
 if ($exe -ne $portable -and $exe -ne "$env:LOCALAPPDATA\Programs\ComfyTray\ComfyTray.exe") {throw 'Unexpected application path'}
 $scratch=Join-Path "$env:TEMP\opencode" ("ComfyTray-TestWave-"+[guid]::NewGuid())
 $null=New-Item -ItemType Directory -Path "$scratch\ComfyTray"
-[IO.File]::WriteAllText("$scratch\ComfyTray\battery.txt","Test Mouse`t12`n")
+$now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+$cache="$scratch\ComfyTray\battery.txt"
+[IO.File]::WriteAllText($cache,"ComfyTray batteries v3`nTest Mouse`t12`t$($now-86400+13)`tUSB`t`nTest Headset`t75`t$($now-120)`tUSB`t`nOld Keyboard`t13`t$($now-86401)`tUSB`t`n")
 $launch=[Diagnostics.ProcessStartInfo]::new($exe,'--start')
 $launch.UseShellExecute=$false
 $launch.EnvironmentVariables['LOCALAPPDATA']=$scratch
@@ -21,6 +23,7 @@ try {
     & "$PSScriptRoot\Test-Visible.ps1"
     $oldDpi=[PanelCapture]::SetThreadDpiAwarenessContext([IntPtr](-4))
     try {
+        $widths=@{}
         foreach($label in 'Battery','Secondary'){
             $shell=if ($label -eq 'Battery') {'Shell_TrayWnd'} else {'Shell_SecondaryTrayWnd'}
             $bar=[PanelCapture]::FindWindow($shell,[IntPtr]::Zero)
@@ -34,23 +37,27 @@ try {
                 $y=[int]($bmp.Height/2)
                 $red=[Drawing.Color]::FromArgb(255,32,45).ToArgb()
                 $edges=@(0..($bmp.Width-1) | Where-Object {$bmp.GetPixel($_,$y).ToArgb() -eq $red})
-                if ($edges.Count -lt 2){throw "Missing red outline on $label. Check the mouse card and battery alerts."}
-                $left=$edges[0]
-                $right=$edges[-1]
-                # Cover a full cycle even with the slowest (3.2 s) preset.
-                $values=for($i=0;$i -lt 25;$i++){
-                    $g.CopyFromScreen($bounds.X,$bounds.Y,0,0,$bmp.Size)
-                    if ($bmp.GetPixel($left,$y).ToArgb() -ne $red -or $bmp.GetPixel($right,$y).ToArgb() -ne $red) {throw 'Unstable border or panel moved'}
-                    $sampleY=$y-[int]($bmp.Height*0.21)
-                    $sampleX=[int](($left+$right)/2)
-                    $bmp.GetPixel($sampleX,$sampleY).R
-                    if ($i -eq 6) {$bmp.Save("$env:TEMP\opencode\Wave-$label.png",[Drawing.Imaging.ImageFormat]::Png)}
-                    Start-Sleep -Milliseconds 140
-                }
-                $range=$values | Measure-Object -Minimum -Maximum
-                if ($range.Maximum-$range.Minimum -lt 5){throw 'No moving wave detected'}
-                "PASS: $label stable red outline; wave range $($range.Minimum)..$($range.Maximum)"
+                if ($edges.Count -ge 2){throw "Stale charge triggered a red outline on $label"}
+                $widths[$label]=@($h,$bmp.Width)
+                "PASS: $label no stale alert"
             } finally { $g.Dispose(); $bmp.Dispose() }
+        }
+        $before=[IO.File]::ReadAllText($cache)
+        if ($before -notmatch 'Test Mouse' -or $before -match 'Old Keyboard'){throw 'Invalid initial visibility'}
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        do {
+            Start-Sleep -Milliseconds 500
+            $after=[IO.File]::ReadAllText($cache)
+        } while ($after -match 'Test Mouse' -and $timer.Elapsed.TotalSeconds -lt 32)
+        if ($after -match 'Test Mouse|Old Keyboard' -or $after -notmatch 'Test Headset'){throw 'Wrong expiry'}
+        Start-Sleep -Milliseconds 1500
+        foreach ($label in $widths.Keys) {
+            $handle,$oldWidth=$widths[$label]
+            $bounds=New-Object Drawing.Rectangle
+            if (![PanelCapture]::GetWindowRect($handle,[ref]$bounds)) {throw 'No panel'}
+            $width=$bounds.Width-$bounds.X
+            if ($width -ge $oldWidth -or $width -le 0){throw "$label did not shrink"}
+            "PASS: $label shrank from $oldWidth to $width after expiry"
         }
     } finally { [void][PanelCapture]::SetThreadDpiAwarenessContext($oldDpi) }
 } finally {
